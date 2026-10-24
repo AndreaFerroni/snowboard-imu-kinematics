@@ -218,3 +218,20 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ==========================================
+# Progetto 1: Snowboard World Cup Telemetry
+# Exclude Raw/Processed Data & Large Media
+# ==========================================
+data/
+*.h5
+*.mat
+*.c3d
+*.mp4
+*.avi
+*.mov
+*.wlmp
+*.png
+*.fig
+*.xlsx
+*.csv
