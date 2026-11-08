@@ -3,7 +3,7 @@ import h5py
 import numpy as np
 import pandas as pd
 from src.models import Athlete, ImuReading, TrialData
-
+from contextlib import nullcontext
 
 class DataLoader:
     """
@@ -24,15 +24,70 @@ class DataLoader:
         self.trials_index = pd.read_csv(self.trials_index_path)
         self.sensors_mapping = pd.read_csv(self.sensors_mapping_path)    
 
-    def load_trial(self, athlete_id: str, trial_name: str) -> TrialData:
+    def _parse_sample_list(self, val):
+        """Converts a string like '777;990;1278' into a 0-based NumPy array."""
+        if pd.isna(val):
+            return None
+
+        return np.fromstring(val, sep=";", dtype=int)
+
+           
+
+    def _read_sensors(
+        self, 
+        h5_file, 
+        active_sensors, 
+        start_idx: int, 
+        end_idx: int, 
+        fs: float, 
+        time_array: np.ndarray,
+    ) -> dict:
+        """Reads sensor data from HDF5 file for active sensors."""
+        sensors_dict = {}
+
+        for _, s_row in active_sensors.iterrows():
+            raw_id = s_row["raw_sensor_id"]    # e.g. "SI-000681"
+            seg_name = s_row["segment_name"]   # e.g. "trunk"
+
+            # 1. Access the calibrated sensor group in HDF5
+            sensor_grp = h5_file[raw_id]["Calibrated"]
+
+            # 2. Slice calibrated streams between start_idx and end_idx
+            acc = sensor_grp["Accelerometers"][start_idx:end_idx, :]
+            gyr = sensor_grp["Gyroscopes"][start_idx:end_idx, :]
+            quat = sensor_grp["Orientation"][start_idx:end_idx, :]
+
+            # 3. Instantiate ImuReading and store it under its anatomical segment name
+            sensors_dict[seg_name] = ImuReading(
+                sensor_id=seg_name,   # e.g. "trunk"
+                fs=fs,
+                time=time_array,
+                acc = acc,
+                gyr = gyr,
+                quat = quat
+            )
+        return sensors_dict
+
+    def load_trial(self, athlete_id: str, trial_name: str, h5_file=None) -> TrialData:
         """Loads a single trial for a given athlete."""
+        
+        
         trial_rows = self.trials_index[
             (self.trials_index["athlete_id"] == athlete_id) & 
             (self.trials_index["trial_type"] == trial_name)
         ]
-        trial_row = trial_rows.iloc[0]
-        file_path = os.path.join(self.data_root,"raw", trial_row["source_files"])
         
+        if trial_rows.empty:
+            raise ValueError(f"Trial '{trial_name}' not found for athlete '{athlete_id}'.")
+        
+        trial_row = trial_rows.iloc[0]
+        
+        file_path = os.path.join(self.data_root,"raw", trial_row["source_files"])
+
+        # If h5_file is already provided, use nullcontext (does NOT close the file on exit).
+        # Otherwise, open the HDF5 file from disk (automatically closed on exit).
+        file_context = nullcontext(h5_file) if h5_file is not None else h5py.File(file_path, "r")
+
         # 1. Get sensor keys active for this athlete (from sensors_mapping.csv)
         active_sensors = self.sensors_mapping[
             (self.sensors_mapping["athlete_id"] == athlete_id) & 
@@ -45,32 +100,21 @@ class DataLoader:
         time_array = np.arange(n_samples) / fs
         sensors_dict = {}
 
-        with h5py.File(file_path, "r") as f:
-            for _, s_row in active_sensors.iterrows():
-                raw_id = s_row["raw_sensor_id"]    # e.g. "SI-000681"
-                seg_name = s_row["segment_name"]   # e.g. "trunk"
 
-                # 1. Access the calibrated sensor group in HDF5
-                sensor_grp = f[raw_id]["Calibrated"]
+        with file_context as f:
+            sensors_dict = self._read_sensors(
+                f, active_sensors, start_idx, end_idx, fs, time_array
+            )
 
-                # 2. Slice calibrated streams between start_idx and end_idx
-                acc = sensor_grp["Accelerometers"][start_idx:end_idx, :]
-                gyr = sensor_grp["Gyroscopes"][start_idx:end_idx, :]
-                quat = sensor_grp["Orientation"][start_idx:end_idx, :]
-
-                # 3. Instantiate ImuReading and store it under its anatomical segment name
-                sensors_dict[seg_name] = ImuReading(
-                    sensor_id=seg_name,   # e.g. "trunk"
-                    fs=fs,
-                    time=time_array,
-                    acc = acc,
-                    gyr = gyr,
-                    quat = quat
-                )
+        video_gates = self._parse_sample_list(trial_row["video_sync_gates_samples"])
+        video_edges = self._parse_sample_list(trial_row["video_sync_edges_samples"])
+        
         trial = TrialData(
             trial_name = trial_name,
             athlete_id = athlete_id,  
-            sensors = sensors_dict
+            sensors = sensors_dict,
+            video_gates = video_gates,
+            video_edges = video_edges
         )
         return trial
     
@@ -102,12 +146,12 @@ class DataLoader:
 
         # Load all trials for this athlete from the index
         athlete_trials = self.trials_index[self.trials_index["athlete_id"] == athlete_id]
-        for _, t_row in athlete_trials.iterrows():
-            t_name = t_row["trial_type"]   # e.g. "statica", "fe_dx", "discesa_1"...
-            
-            # Load trial data using helper method
-            trial_obj = self.load_trial(athlete_id, t_name)
-            
-            # Add trial to athlete container
-            athlete.add_trial(trial_obj)
+        # Retrieve the source file path from the first recorded trial
+        rel_path = athlete_trials.iloc[0]["source_files"]
+        file_path = os.path.join(self.data_root, "raw", rel_path)
+        with h5py.File(file_path, "r") as f:
+            for _, t_row in athlete_trials.iterrows():
+                t_name = t_row["trial_type"]   # e.g. "statica", "fe_dx", "discesa_1"...
+                trial_obj = self.load_trial(athlete_id, t_name, h5_file = f)
+                athlete.add_trial(trial_obj)
         return athlete

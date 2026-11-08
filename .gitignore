@@ -197,32 +197,18 @@ cython_debug/
 .abstra/
 
 # Visual Studio Code
-#   Visual Studio Code specific template is maintained in a separate VisualStudioCode.gitignore that
-#   can be found at https://github.com/github/gitignore/blob/main/Global/VisualStudioCode.gitignore
-#   and can be added to the global gitignore or merged into this file. However, if you prefer, you
-#   could uncomment the following to ignore the entire vscode folder
-# .vscode/
-# Temporary file for partial code execution
+.vscode/
 tempCodeRunnerFile.py
 
-# Ruff stuff:
-.ruff_cache/
+# Personal study notes & Interactive scratch
+docs/obsidian_notes/
+docs/PIANO_GIORNATA_OOP.md
+docs/TODO.md
+notebooks/*
+!notebooks/02_spectral_analysis_and_filtering.ipynb
+!notebooks/04_turn_segmentation_visualizer.ipynb
 
-# PyPI configuration file
-.pypirc
-
-# Marimo
-marimo/_static/
-marimo/_lsp/
-__marimo__/
-
-# Streamlit
-.streamlit/secrets.toml
-
-# ==========================================
-# Progetto 1: Snowboard World Cup Telemetry
-# Exclude Raw/Processed Data & Large Media
-# ==========================================
+# Exclude Raw and Processed Data & Large Media
 data/
 *.h5
 *.mat
@@ -231,7 +217,9 @@ data/
 *.avi
 *.mov
 *.wlmp
-*.png
 *.fig
 *.xlsx
 *.csv
+*.png
+!docs/assets/
+!docs/assets/*.png
