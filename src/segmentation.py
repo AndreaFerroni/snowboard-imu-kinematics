@@ -1,9 +1,10 @@
 """Turn segmentation and 4-phase timing module for alpine snowboarding telemetry.
 
-Implements the coupled gyroscope + accelerometer segmentation algorithm from the
-bachelor thesis ('Analisi Cinematica delle Fasi di Curva nello Snowboard tramite Sensori Inerziali'):
+Implements the coupled roll + accelerometer segmentation algorithm and dual-band
+PCA kinematics for alpine snowboarding:
 1. Extracts the 13 strictly alternating edge switches (E_1 .. E_13) from the leading
-   shank's anteroposterior angular velocity (omega_y, filtered at 1.0 Hz).
+   shank's quaternion board-edging roll rate (filtered at 1.0 Hz, aligned in polarity
+   with omega_y), falling back directly to 1.0 Hz omega_y when 3D quaternions are absent.
 2. Within each edge-to-edge interval [E_k, E_{k+1}], locates the corresponding gate
    passage (G_k, 12 gates total) as the coupled local extremum of the leading shank's
    mediolateral acceleration (a_z, filtered at 1.0 Hz).
@@ -12,7 +13,7 @@ bachelor thesis ('Analisi Cinematica delle Fasi di Curva nello Snowboard tramite
 """
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 import numpy as np
 import pandas as pd
 from scipy.signal import find_peaks
@@ -105,10 +106,26 @@ def detect_turns_and_gates(
     min_dist_samples = int(min_edge_distance_s * fs)
 
     # 1. Zero-phase 4th-order Butterworth low-pass filtering at 1.0 Hz
-    wy_filt = butterworth_lowpass(sens.gyr[:, 1], cutoff_hz=cutoff_hz, fs=fs, order=filter_order)
+    # When 3D quaternions are available, use the PCA-calibrated board edging roll rate
+    # (invariant to binding stance angle beta_binding, fixing Goofy asymmetry on atleta_02);
+    # otherwise fall back to raw shank gyr_y (e.g., synthetic tests without quaternions).
+    gyr_y_filt = butterworth_lowpass(sens.gyr[:, 1], cutoff_hz=cutoff_hz, fs=fs, order=filter_order)
+    if sens.quat is not None and float(np.max(np.std(sens.quat, axis=0))) > 1e-3:
+        from src.kinematics import align_sensor_to_anatomical, compute_gravity_tilt
+
+        q_anat = align_sensor_to_anatomical(sens.quat, leading_shank)
+        _, roll_deg = compute_gravity_tilt(q_anat, q_static_mean=q_anat[0], is_anatomical=True)
+        roll_lp = butterworth_lowpass(roll_deg - np.median(roll_deg), cutoff_hz=cutoff_hz, fs=fs, order=filter_order)
+        wy_filt = np.gradient(np.deg2rad(roll_lp), 1.0 / fs)
+        # Preserve thesis sign convention (positive/negative matches shank gyr_y)
+        if float(np.std(gyr_y_filt)) > 1e-4 and float(np.corrcoef(wy_filt, gyr_y_filt)[0, 1]) < 0.0:
+            wy_filt = -wy_filt
+    else:
+        roll_lp = None
+        wy_filt = gyr_y_filt
     az_filt = butterworth_lowpass(sens.acc[:, 2], cutoff_hz=cutoff_hz, fs=fs, order=filter_order)
 
-    # 2. Find candidate positive and negative peaks on omega_y
+    # 2. Find candidate positive and negative peaks on roll rate
     pos_pks, _ = find_peaks(wy_filt, distance=min_dist_samples, prominence=peak_prominence, height=peak_height)
     neg_pks, _ = find_peaks(-wy_filt, distance=min_dist_samples, prominence=peak_prominence, height=peak_height)
 
@@ -117,14 +134,18 @@ def detect_turns_and_gates(
     ]
     events.sort(key=lambda x: x[0])
 
-    # 3. Enforce strict sign alternation (+ / - / + / -)
-    # If two consecutive detections share the same sign (e.g., an amateur double-wobble),
+    # 3. Enforce strict sign alternation (+ / - / + / -) and minimum physical turn duration
+    # If two consecutive detections share the same sign OR are closer than 0.80s (amateur double-wobble),
     # retain the dominant peak with higher angular velocity magnitude.
+    min_opp_samples = int(0.80 * fs)
     alternating_events = []
     for ev in events:
         if not alternating_events:
             alternating_events.append(ev)
         elif alternating_events[-1][1] == ev[1]:
+            if ev[2] > alternating_events[-1][2]:
+                alternating_events[-1] = ev
+        elif (ev[0] - alternating_events[-1][0]) < min_opp_samples:
             if ev[2] > alternating_events[-1][2]:
                 alternating_events[-1] = ev
         else:
@@ -164,15 +185,29 @@ def detect_turns_and_gates(
         e1 = int(edge_indices[k])
         e2 = int(edge_indices[k + 1])
         sub_az = az_filt[e1 : e2 + 1]
+        margin = max(1, int(0.25 * len(sub_az)))
 
         # When entry omega_y > 0, mediolateral acceleration az reaches a local minimum at gate crossing;
         # when entry omega_y < 0, az reaches a local maximum at gate crossing.
+        # Restrict candidate peaks to interior [25%, 75%] to reject boundary bumps and prevent gate bunching.
         if wy_filt[e1] > 0:
             pks, _ = find_peaks(-sub_az)
-            g_idx = e1 + int(pks[np.argmax(-sub_az[pks])]) if len(pks) > 0 else e1 + int(np.argmin(sub_az))
+            pks = [p for p in pks if margin <= p <= len(sub_az) - 1 - margin]
+            if len(pks) > 0:
+                g_idx = e1 + int(pks[int(np.argmax(-sub_az[pks]))])
+            elif roll_lp is not None:
+                g_idx = e1 + int(np.argmax(np.abs(roll_lp[e1 : e2 + 1])))
+            else:
+                g_idx = e1 + margin + int(np.argmin(sub_az[margin : len(sub_az) - margin]))
         else:
             pks, _ = find_peaks(sub_az)
-            g_idx = e1 + int(pks[np.argmax(sub_az[pks])]) if len(pks) > 0 else e1 + int(np.argmax(sub_az))
+            pks = [p for p in pks if margin <= p <= len(sub_az) - 1 - margin]
+            if len(pks) > 0:
+                g_idx = e1 + int(pks[int(np.argmax(sub_az[pks]))])
+            elif roll_lp is not None:
+                g_idx = e1 + int(np.argmax(np.abs(roll_lp[e1 : e2 + 1])))
+            else:
+                g_idx = e1 + margin + int(np.argmax(sub_az[margin : len(sub_az) - margin]))
 
         gate_indices_list.append(g_idx)
 
@@ -247,3 +282,171 @@ def turns_to_dataframe(turns: List[TurnSegment]) -> pd.DataFrame:
         )
 
     return pd.DataFrame([t.__dict__ for t in turns])
+
+
+@dataclass
+class DualBandTurnKinematics:
+    """High-bandwidth biomechanical features extracted via Dual-Band PCA projection.
+
+    Follows the Multi-Scale / Dual-Band Inertial Processing paradigm:
+    - Fasel et al. (2016, 2017): 1.0-1.5 Hz band for macroscopic turn topology and axis
+      calibration; 4.0+ Hz band for true edge-switch angular velocity and snap.
+    - Chardonnens et al. (2013): Quantifies peak angular velocity underestimation caused
+      by 1.0 Hz smoothing (~20-30%).
+    - Seel et al. (2014): Functional axis identification on low-pass macro motion to avoid
+      covariance corruption from high-frequency chatter.
+
+    Attributes:
+        turn_index: Progressive 1-based index of the official race turn (1..12).
+        turn_type: 'backside' or 'frontside'.
+        start_time: Entry edge switch timestamp [s].
+        end_time: Exit edge switch timestamp [s].
+        peak_roll_macro_rad_s: Peak roll rate on the 1.0 Hz segmentation band [rad/s].
+        peak_roll_hf_rad_s: True peak roll rate on the wideband (4.0 Hz) PCA projection [rad/s].
+        underestimation_pct: Relative peak attenuation caused by 1.0 Hz filtering [%].
+        edge_jerk_rad_s2: Peak angular acceleration (dp/dt) during edge engagement [rad/s^2].
+        chatter_v3_rms_rad_s: High-frequency (>5 Hz) ice chatter RMS isolated on v3 [rad/s].
+        v1_explained_var_pct: Variance captured by the primary roll eigenvector v1 [%].
+    """
+
+    turn_index: int
+    turn_type: str
+    start_time: float
+    end_time: float
+    peak_roll_macro_rad_s: float
+    peak_roll_hf_rad_s: float
+    underestimation_pct: float
+    edge_jerk_rad_s2: float
+    chatter_v3_rms_rad_s: float
+    v1_explained_var_pct: float
+
+
+def extract_dual_band_turn_kinematics(
+    trial: TrialData,
+    stance: str,
+    seg_cutoff_hz: float = 1.0,
+    pca_calib_cutoff_hz: float = 1.5,
+    hf_cutoff_hz: float = 4.0,
+    chatter_highpass_hz: float = 5.0,
+    filter_order: int = 4,
+) -> List[DualBandTurnKinematics]:
+    """Extracts true high-bandwidth turn kinematics via Dual-Band PCA projection.
+
+    Pipeline:
+    1. Calibrate the 3D PCA orthonormal triad V = [v1, v2, v3] on the low-frequency
+       macro turn band (`pca_calib_cutoff_hz`, default 1.5 Hz) so high-frequency ice
+       chatter does not bias the covariance matrix (Seel et al., 2014).
+    2. Segment the 12 official turns on the smooth `seg_cutoff_hz` (1.0 Hz) band to
+       guarantee zero false-positive edge detections (Fasel et al., 2016).
+    3. Project the wideband (`hf_cutoff_hz`, default 4.0 Hz) and raw gyroscope
+       signals onto V to recover true peak roll velocity, angular jerk (edge snap),
+       and orthogonal ice chatter on v3 (Chardonnens et al., 2013; Fasel et al., 2016).
+
+    Args:
+        trial: TrialData object containing synchronized IMU readings.
+        stance: Athlete stance ('regular' -> shank_l, 'goofy' -> shank_r).
+        seg_cutoff_hz: Low-pass cutoff for robust turn/gate segmentation [Hz].
+        pca_calib_cutoff_hz: Low-pass cutoff for estimating the PCA covariance matrix [Hz].
+        hf_cutoff_hz: Wideband low-pass cutoff for dynamic edge-switch metrics [Hz].
+        chatter_highpass_hz: Frequency above which v3 energy is classified as chatter [Hz].
+        filter_order: Butterworth filter order.
+
+    Returns:
+        List of DualBandTurnKinematics, one per segmented turn.
+    """
+    stance_lower = stance.lower()
+    leading_shank = "shank_l" if stance_lower == "regular" else "shank_r"
+    if leading_shank not in trial.sensors:
+        raise KeyError(
+            f"Leading shank '{leading_shank}' for stance '{stance}' not found in trial '{trial.trial_name}'."
+        )
+
+    sens = trial.sensors[leading_shank]
+    fs = sens.fs
+    time = sens.time
+    dt = 1.0 / fs
+
+    # 1. Calibrate PCA triad V on macro band (immune to high-frequency chatter)
+    g_calib = butterworth_lowpass(sens.gyr, cutoff_hz=pca_calib_cutoff_hz, fs=fs, order=filter_order)
+    g_mean = np.mean(g_calib, axis=0)
+    g_centered = g_calib - g_mean
+    cov = np.cov(g_centered, rowvar=False)
+    evals, evecs = np.linalg.eigh(cov)
+    idx = np.argsort(evals)[::-1]
+    evals = evals[idx]
+    V = evecs[:, idx].copy()
+
+    ref_sign = 1 if stance_lower == "regular" else -1
+    if np.dot(V[:, 0], np.array([0.0, 1.0, 0.0])) * ref_sign < 0.0:
+        V[:, 0] = -V[:, 0]
+    if np.linalg.det(V) < 0.0:
+        V[:, 2] = -V[:, 2]
+
+    total_var = float(np.sum(evals))
+    v1_var_pct = (float(evals[0]) / total_var * 100.0) if total_var > 1e-12 else 0.0
+
+    # 2. Segment turns on smooth 1.0 Hz band
+    turns = detect_turns(trial, stance=stance, cutoff_hz=seg_cutoff_hz, filter_order=filter_order)
+    if not turns:
+        return []
+
+    # 3. Project macro (1.0 Hz), wideband (4.0 Hz), and raw signals onto V
+    p_macro = (butterworth_lowpass(sens.gyr, cutoff_hz=seg_cutoff_hz, fs=fs, order=filter_order) - g_mean) @ V
+    p_hf = (butterworth_lowpass(sens.gyr, cutoff_hz=hf_cutoff_hz, fs=fs, order=filter_order) - g_mean) @ V
+    p_raw = (sens.gyr - g_mean) @ V
+
+    # High-pass v3 chatter residual: v3_raw - LP(v3_raw, chatter_highpass_hz)
+    v3_lp = butterworth_lowpass(p_raw[:, 2], cutoff_hz=chatter_highpass_hz, fs=fs, order=filter_order)
+    v3_chatter = p_raw[:, 2] - v3_lp
+
+    features: List[DualBandTurnKinematics] = []
+    for tr in turns:
+        m = (time >= tr.start_time) & (time <= tr.end_time)
+        if not np.any(m):
+            continue
+
+        pk_macro = float(np.max(np.abs(p_macro[m, 0])))
+        pk_hf = float(np.max(np.abs(p_hf[m, 0])))
+        under_pct = ((pk_hf - pk_macro) / pk_hf * 100.0) if pk_hf > 1e-9 else 0.0
+
+        dp_hf = np.gradient(p_hf[m, 0], dt)
+        edge_jerk = float(np.max(np.abs(dp_hf)))
+        chatter_rms = float(np.sqrt(np.mean(v3_chatter[m] ** 2)))
+
+        features.append(
+            DualBandTurnKinematics(
+                turn_index=tr.turn_index,
+                turn_type=tr.turn_type,
+                start_time=tr.start_time,
+                end_time=tr.end_time,
+                peak_roll_macro_rad_s=round(pk_macro, 3),
+                peak_roll_hf_rad_s=round(pk_hf, 3),
+                underestimation_pct=round(under_pct, 2),
+                edge_jerk_rad_s2=round(edge_jerk, 3),
+                chatter_v3_rms_rad_s=round(chatter_rms, 3),
+                v1_explained_var_pct=round(v1_var_pct, 2),
+            )
+        )
+
+    return features
+
+
+def dual_band_to_dataframe(features: List[DualBandTurnKinematics]) -> pd.DataFrame:
+    """Converts a list of DualBandTurnKinematics dataclasses into a pandas DataFrame."""
+    if not features:
+        return pd.DataFrame(
+            columns=[
+                "turn_index",
+                "turn_type",
+                "start_time",
+                "end_time",
+                "peak_roll_macro_rad_s",
+                "peak_roll_hf_rad_s",
+                "underestimation_pct",
+                "edge_jerk_rad_s2",
+                "chatter_v3_rms_rad_s",
+                "v1_explained_var_pct",
+            ]
+        )
+    return pd.DataFrame([f.__dict__ for f in features])
+
