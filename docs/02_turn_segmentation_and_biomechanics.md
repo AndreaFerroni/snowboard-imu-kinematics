@@ -1,107 +1,106 @@
-# Turn Segmentation & Biomechanical Performance Analysis
+# 02 — Turn Segmentation & Biomechanical Performance Analysis
 
-**[← Previous: Spectral Analysis & Filtering](01_spectral_analysis_and_filtering.md)** | **[Back to Main README](../README.md)**
+**[← Previous: Spectral Analysis & Filtering](01_spectral_analysis_and_filtering.md)** | **[Back to Main README](../README.md)** | **[Next: 3D Joint Kinematics & MEKF →](03_joint_kinematics_and_mekf.md)**
 
 ---
 
-## 1. Coupled Edge-Switch and Gate Segmentation Model
+## 1. Coupled Edge-Switch and Gate Segmentation
 
-A giant slalom course consists of 12 consecutive turns bounded by **13 edge switches** ($E_1, E_2, \dots, E_{13}$) and **12 gate passages** ($P_1, P_2, \dots, P_{12}$). Rather than searching for gates via unconstrained thresholding, [`src/segmentation.py`](../src/segmentation.py) enforces the physical coupling between board rotation and centripetal loading on the **leading shank** (`shank_l` for Regular, `shank_r` for Goofy):
+The Val Senales giant slalom course contains 12 central steady-state turns bounded by **13 edge switches (`E1..E13`)** and **12 central gate passages (`G1..G12`)**, flanked by short half-turns at the start (`B1`) and finish (`B14`). [`src/segmentation.py`](../src/segmentation.py) pairs board roll velocity with centripetal acceleration on the leading shank (`shank_l` for Regular, `shank_r` for Goofy):
 
-1. **Edge Switches ($E_k$)**: Identified as a strictly alternating sequence of 13 positive and negative local extrema on the $1.0\text{ Hz}$ filtered roll angular velocity $\omega_y(t)$. Each peak corresponds to the instant of maximum roll rate during edge-to-edge inversion (unweighting and board flat-base transition).
-2. **Gate Passages ($P_k$)**: Within each bounded turn interval $[E_k, E_{k+1}]$, the athlete reaches maximum turn curvature near the gate stub. This manifests as a local extremum of opposite polarity on the $1.0\text{ Hz}$ mediolateral acceleration $a_z(t)$ (local minimum when $\omega_y(E_k) > 0$, local maximum when $\omega_y(E_k) < 0$).
+1. **Edge Switches (`E_k`):** When 3D quaternions are available, `detect_turns_and_gates()` computes anatomical board edging roll (`compute_gravity_tilt` filtered at `1.0 Hz`) and differentiates it (inverting sign if needed to match `gyr_y` polarity); on synthetic trials without quaternions, it falls back directly to `1.0 Hz` filtered `gyr_y`. Alternating extrema are pruned (`>= 0.80 s` separation) and the highest-scoring 13-edge alternating race window (`expected_edges=13`, max step `5.0 s`) is selected—so 13 edge switches and 12 turns per run are a structural protocol constraint rather than an unconstrained peak count.
+2. **Gate Passages (`G_k`):** Inside each interval `[E_k, E_{k+1}]`, peak turn curvature near the gate appears inside the central `[25%, 75%]` window as the opposite-polarity extremum on `1.0 Hz` mediolateral acceleration `a_z(t)` (local minimum when `ω_y(E_k) > 0`, local maximum when `ω_y(E_k) < 0`).
+3. **Dual-Band 3D PCA (`extract_dual_band_turn_kinematics`):** Separately from turn detection, this helper runs 3D PCA on `1.5 Hz` angular velocity to recover steering rates (`v2`), edge-switch jerk, and high-frequency snow chatter (`v3`) without stance bias.
+
+Reading raw `ω_y` alone failed on Goofy riders because `45°–55°` forward binding angles tilt sensor axes and skew left/right turn durations (`σ = 0.88 s`). Using quaternion-aligned board roll cuts Goofy scatter to `σ = 0.28 s` while keeping Regular timing intact.
 
 ![Full Run Turn Segmentation](assets/fig02_turn_segmentation_overview.png)
 
-### Four-Phase Temporal Decomposition
-Each turn $k \in \{1, \dots, 12\}$ is decomposed into two functional sub-phases:
-- **Entry Phase ($T_1 = t_{P_k} - t_{E_k}$)**: From initial edge switch $E_k$ to gate passage $P_k$ (edge engagement, line initiation above the fall line, and progressive board bending).
-- **Exit Phase ($T_2 = t_{E_{k+1}} - t_{P_k}$)**: From gate passage $P_k$ to the subsequent edge switch $E_{k+1}$ (unloading, elastic rebound, and cross-under/cross-over preparation).
-- **Stance Polarity**: Because Turn 1 of the giant slalom setup turns to the rider's right, **Regular** athletes (left foot forward) initiate the run on their **Backside** (heelside) edge, whereas **Goofy** athletes (right foot forward) initiate on their **Frontside** (toeside) edge.
+### Four-Phase Turn Decomposition
+Each steady-state turn `k = 1..12` is divided at gate passage `G_k`:
+- **Entry Phase (`T1 = t(G_k) - t(E_k)`):** From edge switch `E_k` to gate `G_k`, covering edge engagement above the fall line and turn initiation.
+- **Exit Phase (`T2 = t(E_{k+1}) - t(G_k)`):** From gate `G_k` to the next edge switch `E_{k+1}`, covering unloading and transition to the next edge.
+- **Stance Polarity (`Regular` vs. `Goofy`):** In the Val Senales race protocol (`trials_index.csv` / `segmentation.py`), Turn 1 engages the **Regular** rider's **Backside** (heelside) edge (`ω_y > 0`) and the **Goofy** rider's **Frontside** (toeside) edge (`ω_y < 0`), alternating thereafter. `detect_turns_and_gates` sets the expected first-edge sign directly from `stance`.
 
 ![Backside vs Frontside Turn Decomposition](assets/fig03_backside_vs_frontside_grid.png)
 
 ---
 
-## 2. High-Speed Video Ground-Truth Validation (250 fps Kinovea)
+## 2. Verification Against 250 fps Video
 
-Synchronized $250\text{ fps}$ video recordings (calibrated in Kinovea) were captured across the central camera sector for subjects `atleta_03` (World Cup Pro) and `atleta_04`, `05`, `06` (Amateurs). 
+Synchronized 250 fps video (calibrated in Kinovea) covered the middle camera sector for `atleta_03` (World Cup Pro) and amateurs `atleta_04`, `05`, and `06`:
 
-- In professional carving (`atleta_03`, shown in **Figure 3** above), the IMU-derived gate passage $P_k$ aligns with the optical gate crossing within **$\Delta t = +63\text{ ms}$** on Backside and **$\Delta t = +110\text{ ms}$** on Frontside.
-- Across the cohort, edge-switch timing $E_k$ achieves a Mean Absolute Error of **$96.4\text{ ms}$** ($\sim 12$ samples at $128\text{ Hz}$).
-- In lower-level amateurs, a systematic biomechanical lag appears between optical gate passage and peak mediolateral acceleration $a_z$: while professionals reach peak carving load *at* the gate ($\tau = T_1 / T_{\text{tot}} \approx 45\text{–}47\%$), amateurs cross the gate before engaging the edge and undergo peak compression hundreds of milliseconds *below* the gate while skidding sideways.
+- On professional runs (`atleta_03`, **Figure 3** above), IMU gate crossing `G_k` matches optical gate passage within **+63 ms** on Backside and **+110 ms** on Frontside.
+- Across all video-covered runs, edge-switch timing `E_k` achieves a Mean Absolute Error of **96.4 ms** (~12 samples at 128 Hz).
+- Video synchronization also reveals a timing lag in amateurs: Pros reach peak centripetal compression near the gate (`T1 / T_tot ≈ 45–47%`), whereas amateurs cross the gate before engaging the edge and reach maximum load hundreds of milliseconds *below* the gate while braking sideways.
 
 ---
 
-## 3. Outlier Rejection Protocol
+## 3. Removing Fall and Braking Outliers (12-Run Baseline ANOVA)
 
-Evaluating all 143 raw segmented turns across the 6 OPAL athletes (12 runs) revealed **6 anomalous turns** with total duration $T_{\text{tot}} \ge 4.0\text{ s}$ (compared to the normal giant slalom range of $1.3\text{ – }3.2\text{ s}$):
+Note on sample counts: The ANOVA tables below (Sections 3–6) preserve the 12-run baseline benchmark (where the earlier single-axis `gyr_y` run segmented 143 turns across the 12 baseline descents, leaving **N = 137** valid turns after excluding **6 turns >= 4.0 s** caused by falls or finish-area stops). With the quaternion-roll detector, all 12 turns per run are captured cleanly (`144` across the 12 baseline runs and `156` across all 13 OPAL runs). Because all turns come from just **N = 6** riders (3 Pro vs. 3 Amateur), turn-level `p`-values treat consecutive turns per rider as repeated observations rather than independent subjects.
 
-| Athlete | Category | Trial | Turn # | Edge | Duration ($T_{\text{tot}}$) | Physical Cause |
+| Athlete | Category | Trial | Turn # | Edge | Duration (`T_tot`) | Cause |
 | :--- | :--- | :--- | :---: | :--- | :---: | :--- |
-| `atleta_06` | Amateur | `discesa_1` | 12 | Frontside | **15.34 s** | Loss of control, fall, and complete stop before finish |
-| `atleta_06` | Amateur | `discesa_2` | 6 | Frontside | **9.24 s** | Mid-course fall and recovery |
-| `atleta_06` | Amateur | `discesa_2` | 7 | Backside | **4.90 s** | Slow re-entry immediately following Turn 6 fall |
-| `atleta_05` | Amateur | `discesa_1` | 12 | Frontside | **4.84 s** | Post-finish braking glide included in window |
-| `atleta_05` | Amateur | `discesa_2` | 11 | Backside | **4.55 s** | Wide defensive skid near course exit |
+| `atleta_06` | Amateur | `discesa_1` | 12 | Frontside | **15.34 s** | Loss of balance, fall, and full stop |
+| `atleta_06` | Amateur | `discesa_2` | 6 | Frontside | **9.24 s** | Mid-course fall and restart |
+| `atleta_06` | Amateur | `discesa_2` | 7 | Backside | **4.90 s** | Slow recovery turn after Turn 6 fall |
+| `atleta_05` | Amateur | `discesa_1` | 12 | Frontside | **4.84 s** | Finish-area braking glide inside window |
+| `atleta_05` | Amateur | `discesa_2` | 11 | Backside | **4.55 s** | Wide skid near course exit |
 | `atleta_04` | Amateur | `discesa_2` | 12 | Backside | **4.08 s** | Late exit braking at final gate |
 
-> **Consistency with Thesis Benchmarks**: Including the 6 fall/stop outliers artificially inflates Amateur Frontside duration to $3.44 \pm 2.39\text{ s}$. Applying the $T_{\text{tot}} < 4.0\text{ s}$ filter yields **$2.75 \pm 0.34\text{ s}$**, matching the reference value reported in Table 8 of the thesis (**$2.73 \pm 0.46\text{ s}$**). All statistical tests below are computed on the cleaned dataset ($N = 137$ turns: 72 Pro, 65 Amateur).
+> Keeping those 6 outlier turns inflates Amateur Frontside duration to `3.44 ± 2.39 s`. Filtering `T_tot < 4.0 s` yields **2.75 ± 0.34 s**, matching our earlier baseline benchmark (**2.73 ± 0.46 s**) and leaving **N = 137** steady-state turns (72 Pro, 65 Amateur).
 
 ---
 
-## 4. World Cup Pro vs. Amateur Statistical Benchmark (ANOVA)
+## 4. World Cup Pro vs. Amateur ANOVA
 
-One-way Analysis of Variance (`scipy.stats.f_oneway`) across the $N = 137$ valid turns demonstrates highly significant separation across all temporal and dynamic metrics:
+One-way ANOVA (`scipy.stats.f_oneway`) over the `N = 137` turns separates Pros from Amateurs across timing and roll-rate variables:
 
 ![Pro vs Amateur Boxplots](assets/fig04_pro_vs_amateur_anova.png)
 
-| Parameter | World Cup Pro ($N=72$) | Amateurs ($N=65$) | Difference ($\Delta$) | One-Way ANOVA ($F$, $p$-value) |
+| Parameter | World Cup Pro (`N = 72`) | Amateurs (`N = 65`) | Difference | One-Way ANOVA (Turn-Level) |
 | :--- | :---: | :---: | :---: | :--- |
-| **Total Turn Duration ($T_{\text{tot}}$)** | **$1.72 \pm 0.48\text{ s}$** | **$2.46 \pm 0.60\text{ s}$** | $-0.74\text{ s}$ ($-30.1\%$) | $F = 63.64,\; p = 7.67 \times 10^{-13}$ *** |
-| **Gate Entry Phase ($T_1$)** | **$0.79 \pm 0.45\text{ s}$** | **$1.06 \pm 0.48\text{ s}$** | $-0.27\text{ s}$ ($-25.5\%$) | $F = 11.90,\; p = 7.58 \times 10^{-4}$ *** |
-| **Gate Exit Phase ($T_2$)** | **$0.93 \pm 0.40\text{ s}$** | **$1.40 \pm 0.58\text{ s}$** | $-0.47\text{ s}$ ($-33.6\%$) | $F = 30.70,\; p = 1.97 \times 10^{-7}$ *** |
-| **Peak Roll Rate ($|\omega_y|$)** | **$1.91 \pm 0.57\text{ rad/s}$** | **$1.58 \pm 0.40\text{ rad/s}$** | $+0.33\text{ rad/s}$ ($+20.9\%$) | $F = 15.77,\; p = 1.13 \times 10^{-4}$ *** |
-| **Backside Duration ($T_{\text{tot, BS}}$)** | **$1.74 \pm 0.43\text{ s}$** | **$2.39 \pm 0.50\text{ s}$** | $-0.65\text{ s}$ ($-27.2\%$) | $p < 0.001$ *** |
-| **Frontside Duration ($T_{\text{tot, FS}}$)** | **$1.70 \pm 0.52\text{ s}$** | **$2.75 \pm 0.34\text{ s}$** | $-1.05\text{ s}$ ($-38.2\%$) | $p < 0.001$ *** |
+| **Total Turn Duration (`T_tot`)** | **1.72 ± 0.48 s** | **2.46 ± 0.60 s** | -0.74 s (-30.1%) | `F = 63.64, p = 7.67e-13` *** |
+| **Gate Entry (`T1`)** | **0.79 ± 0.45 s** | **1.06 ± 0.48 s** | -0.27 s (-25.5%) | `F = 11.90, p = 7.58e-4` *** |
+| **Gate Exit (`T2`)** | **0.93 ± 0.40 s** | **1.40 ± 0.58 s** | -0.47 s (-33.6%) | `F = 30.70, p = 1.97e-7` *** |
+| **Peak Roll Rate (`\|ω_y\|`)** | **1.91 ± 0.57 rad/s** | **1.58 ± 0.40 rad/s** | +0.33 rad/s (+20.9%) | `F = 15.77, p = 1.13e-4` *** |
+| **Backside Duration** | **1.74 ± 0.43 s** | **2.39 ± 0.50 s** | -0.65 s (-27.2%) | `p < 0.001` *** |
+| **Frontside Duration** | **1.70 ± 0.52 s** | **2.75 ± 0.34 s** | -1.05 s (-38.2%) | `p < 0.001` *** |
 
 ---
 
-## 5. Mechanics of Elastic Recoil vs. Energy Dissipation
+## 5. Entry Loading vs. Exit Speed
 
-A key biomechanical question is *where* within the turn cycle professional athletes generate elastic board rebound (*whip effect*) instead of dissipating kinetic energy through snow friction. Evaluating the first time derivatives of the filtered shank dynamics across $T_1$ and $T_2$ reveals the underlying mechanism:
+To see why gate exit `T2` differs more strongly between skill groups than entry `T1` (`0.93 s` vs. `1.40 s`), we inspect the first time derivatives of filtered `a_z` and `ω_y` on the leading shank (note: without strain gauges mounted directly on the snowboard, elastic board bending is inferred indirectly from tibial kinematics and scales naturally with higher Pro speed and turn frequency):
 
-| Dynamic Derivative Metric | Turn Phase | World Cup Pro | Amateurs | $\Delta$ % | ANOVA $p$-value |
+| Derivative Metric (Leading Shank) | Phase | World Cup Pro | Amateurs | Difference | ANOVA `p`-value |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Lateral Jerk ($|da_z/dt|$)** | **$T_1$ (Pre-Gate)** | **$7.62 \pm 4.38\text{ m/s}^3$** | **$5.43 \pm 1.96\text{ m/s}^3$** | **$+40.5\%$** | $p = 3.30 \times 10^{-4}$ *** |
-| **Lateral Jerk ($|da_z/dt|$)** | **$T_2$ (Post-Gate)** | **$6.42 \pm 3.94\text{ m/s}^3$** | **$4.92 \pm 2.26\text{ m/s}^3$** | **$+30.7\%$** | $p = 8.20 \times 10^{-3}$ ** |
-| **Roll Angular Accel. ($|\alpha_y| = |d\omega_y/dt|$)** | **$T_1$ (Pre-Gate)** | **$4.07 \pm 1.53\text{ rad/s}^2$** | **$3.29 \pm 1.35\text{ rad/s}^2$** | **$+23.8\%$** | $p = 2.15 \times 10^{-3}$ ** |
-| **Roll Angular Accel. ($|\alpha_y| = |d\omega_y/dt|$)** | **$T_2$ (Post-Gate)** | **$4.31 \pm 1.54\text{ rad/s}^2$** | **$3.48 \pm 1.50\text{ rad/s}^2$** | **$+23.9\%$** | $p = 1.97 \times 10^{-3}$ ** |
+| **Lateral Jerk (`\|da_z/dt\|`)** | `T1` (Pre-Gate) | **7.62 ± 4.38 m/s³** | **5.43 ± 1.96 m/s³** | **+40.5%** | `p = 3.30e-4` *** |
+| **Lateral Jerk (`\|da_z/dt\|`)** | `T2` (Post-Gate) | **6.42 ± 3.94 m/s³** | **4.92 ± 2.26 m/s³** | **+30.7%** | `p = 8.20e-3` ** |
+| **Roll Accel. (`\|dω_y/dt\|`)** | `T1` (Pre-Gate) | **4.07 ± 1.53 rad/s²** | **3.29 ± 1.35 rad/s²** | **+23.8%** | `p = 2.15e-3` ** |
+| **Roll Accel. (`\|dω_y/dt\|`)** | `T2` (Post-Gate) | **4.31 ± 1.54 rad/s²** | **3.48 ± 1.50 rad/s²** | **+23.9%** | `p = 1.97e-3` ** |
 
-### Physical Interpretation
-1. **Elastic Energy Storage Happens in $T_1$ (Above the Fall Line)**:
-   The most pronounced dynamic difference is the **entry lateral jerk ($|da_z/dt|$ in $T_1$)**, which is **+40.5% higher** in World Cup athletes ($p = 0.00033$). Rather than waiting for gravity to pull them down the fall line, professional riders aggressively engage the steel edge and bend the board into a reverse-camber arc *before* reaching the gate stub, storing elastic potential energy ($U = \frac{1}{2}k\Delta x^2$) up to the turn apex $P_k$.
-2. **Catapult Release in $T_2$ ($|\alpha_y|$ Peaks at Turn Exit)**:
-   Immediately after clearing the gate ($P_k$), the professional unweights the board rapidly (`jerk_t2` $+30.7\%$). Released from normal load, the flexed snowboard snaps back toward its neutral camber, accelerating the shank into the next edge switch ($E_{k+1}$) with a peak roll angular acceleration of **$4.31\text{ rad/s}^2$** (higher in $T_2$ than in $T_1$).
-3. **Why Amateurs Skid in $T_2$ ($1.40\text{ s}$ vs. $0.93\text{ s}$)**:
-   Amateurs exhibit a low loading rate in $T_1$ ($5.43\text{ m/s}^3$), drifting down the fall line on a relatively flat board. Arriving late and fast underneath the gate, they are forced to push the rear leg sideways during $T_2$, spending $1.40\text{ s}$ in a frictional skid that dissipates mechanical energy as snow chatter rather than elastic rebound.
+1. **Higher Entry Loading Rate (`T1`):** Pros build lateral acceleration faster above the fall line (+40.5% higher `|da_z/dt|`), consistent with earlier edge engagement before reaching gate `G_k`.
+2. **Faster Exit Transition (`T2`):** Past the gate, Pros switch edges at higher angular acceleration (**4.31 rad/s²**), consistent with unloading the edge cleanly into transition `E_{k+1}`.
+3. **Longer Exit Braking in Amateurs:** Amateurs show lower loading rates in `T1` (`5.43 m/s³`) and spend longer (`1.40 s`) in `T2` braking below the gate.
 
 ---
 
-## 6. Stance Stratification (Regular vs. Goofy) & Simpson's Paradox
+## 6. Simpson's Paradox Between Regular and Goofy
 
-Pooling all 137 turns naively by stance suggests that Regular riders complete turns faster than Goofy riders ($1.88 \pm 0.53\text{ s}$ vs. $2.25 \pm 0.71\text{ s}$, $p = 0.0007$). However, cross-tabulating stance against skill category exposes a classic **Simpson's Paradox** driven by sample imbalance:
-- The **Regular** sub-cohort contains 2 Professionals (`atleta_01`, `03`) and 1 Amateur (`atleta_06`) $\rightarrow$ **73% Pro turns**.
-- The **Goofy** sub-cohort contains 1 Professional (`atleta_02`) and 2 Amateurs (`atleta_04`, `05`) $\rightarrow$ **66% Amateur turns**.
+Comparing all 137 turns solely by stance suggests Regular riders are faster than Goofy riders (`1.88 ± 0.53 s` vs. `2.25 ± 0.71 s`, `p = 0.0007`). Notice that these subgroup totals (`72` Pro and `65` Amateur) come from the legacy 12-run `gyr_y` segmentation run (`143` detected turns across non-uniform baseline counts before `>= 4.0 s` outlier removal). Checking skill distribution reveals classic **Simpson's Paradox** caused by group imbalance:
+- **Regular** contains 2 Pros (`atleta_01`, `03`) and 1 Amateur (`atleta_06`) -> **73% Pro turns**.
+- **Goofy** contains 1 Pro (`atleta_02`) and 2 Amateurs (`atleta_04`, `05`) -> **66% Amateur turns**.
 
-When stratified within skill level, stance differences vanish completely:
+Within each skill group, every stance difference disappears:
 
-| Within-Group Comparison | Regular | Goofy | ANOVA $p$-value | Conclusion |
+| Within-Group Comparison | Regular | Goofy | ANOVA `p`-value | Result |
 | :--- | :---: | :---: | :---: | :--- |
-| **World Cup Pro — $T_{\text{tot}}$** | $1.74 \pm 0.23\text{ s}$ ($N=48$) | $1.67 \pm 0.77\text{ s}$ ($N=24$) | $p = 0.583$ (ns) | Invariant to stance |
-| **World Cup Pro — $T_1$ Entry** | $0.82 \pm 0.35\text{ s}$ | $0.73 \pm 0.60\text{ s}$ | $p = 0.469$ (ns) | Invariant to stance |
-| **World Cup Pro — $T_2$ Exit** | $0.92 \pm 0.36\text{ s}$ | $0.94 \pm 0.47\text{ s}$ | $p = 0.883$ (ns) | Invariant to stance |
-| **World Cup Pro — Peak $|\omega_y|$** | $1.92 \pm 0.55\text{ rad/s}$ | $1.89 \pm 0.62\text{ rad/s}$ | $p = 0.918$ (ns) | Invariant to stance |
-| **Amateurs — $T_{\text{tot}}$** | $2.25 \pm 0.86\text{ s}$ ($N=18$) | $2.55 \pm 0.45\text{ s}$ ($N=47$) | $p = 0.073$ (ns) | Non-significant at $\alpha=0.05$ |
+| **World Cup Pro — `T_tot`** | `1.74 ± 0.23 s` (`N = 48`) | `1.67 ± 0.77 s` (`N = 24`) | `p = 0.583` (ns) | Stance-invariant |
+| **World Cup Pro — `T1` Entry** | `0.82 ± 0.35 s` | `0.73 ± 0.60 s` | `p = 0.469` (ns) | Stance-invariant |
+| **World Cup Pro — `T2` Exit** | `0.92 ± 0.36 s` | `0.94 ± 0.47 s` | `p = 0.883` (ns) | Stance-invariant |
+| **World Cup Pro — Peak `\|ω_y\|`** | `1.92 ± 0.55 rad/s` | `1.89 ± 0.62 rad/s` | `p = 0.918` (ns) | Stance-invariant |
+| **Amateurs — `T_tot`** | `2.25 ± 0.86 s` (`N = 18`) | `2.55 ± 0.45 s` (`N = 47`) | `p = 0.073` (ns) | Non-significant |
 
-This confirms that elite carving kinematics are laterally symmetric and validates the stance-adaptive sign convention implemented in `detect_turns_and_gates`.
+This confirms that elite carving kinematics are symmetric across stances.

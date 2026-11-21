@@ -200,13 +200,16 @@ cython_debug/
 .vscode/
 tempCodeRunnerFile.py
 
-# Personal study notes & Interactive scratch
-docs/obsidian_notes/
-docs/PIANO_GIORNATA_OOP.md
-docs/TODO.md
+# Local scratch notes & drafts
+docs/local_notes/
 notebooks/*
+!notebooks/01_visualize_atleta_01.ipynb
 !notebooks/02_spectral_analysis_and_filtering.ipynb
+!notebooks/03_turn_segmentation_validation.ipynb
 !notebooks/04_turn_segmentation_visualizer.ipynb
+!notebooks/05_joint_kinematics_analysis.ipynb
+!notebooks/06_dead_reckoning_analysis.ipynb
+!notebooks/07_orientation_ekf_benchmark.ipynb
 
 # Exclude Raw and Processed Data & Large Media
 data/
@@ -223,3 +226,4 @@ data/
 *.png
 !docs/assets/
 !docs/assets/*.png
+docs/assets/snowboard_mannequin_3d.html
