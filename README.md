@@ -1,145 +1,193 @@
-# Snowboard World Cup Telemetry & Constrained Dead Reckoning
+# Snowboard World Cup Telemetry & Inertial Dead Reckoning
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/Tests-pytest%20passing-success.svg)](tests/)
-[![Domain](https://img.shields.io/badge/Domain-Inertial%20Biomechanics-orange.svg)]()
+[![Tests](https://img.shields.io/badge/Tests-17%20passed%20(11%20synthetic%20%2B%206%20OPAL)-success.svg)](tests/)
+[![Architecture](https://img.shields.io/badge/Kinematics-MEKF%20%2B%20Functional%20Hinge-2ea043.svg)](docs/03_joint_kinematics_and_mekf.md)
+![Domain](https://img.shields.io/badge/Domain-Inertial%20Biomechanics-orange.svg)
 
-A modular Python framework for processing wearable Inertial Measurement Unit (IMU) telemetry, extracting 4-phase giant slalom turn timing, and benchmarking **World Cup professional snowboarders** against **skilled amateurs** from on-snow acquisitions at the Val Senales glacier.
+This project reconstructs 3D joint angles, carving loads, and slalom trajectories from 128 Hz wearable IMUs recorded on the Val Senales glacier. The dataset covers 6 APDM Opal riders (3 World Cup professionals and 3 skilled amateurs) across 13 timed Parallel Giant Slalom (PGS) descents.
 
-> **Note on Raw Telemetry Data**: Raw experimental recordings (`data/raw/*.h5`, `*.c3d`, high-speed videos, and subject metadata `.csv` files) are excluded from version control due to multi-gigabyte binary size and athlete data privacy agreements. All pre-rendered analysis notebooks, figures (`docs/assets/`), and synthetic unit tests (`pytest`) run out of the box without requiring the local raw dataset.
+![3D Kinematic Mannequin Preview](docs/assets/mannequin_3d_preview.gif)
 
----
+> **Key Results (Pro vs. Amateur):** World Cup Pros complete faster turns (`1.72 s` vs. `2.46 s`), reach higher turn-apex G-loads (`2.65 G` vs. `2.03 G`) at lower yaw angular velocity (`1.78` vs. `2.16 rad/s`), and show smaller inertial slip angles (`16.8°` vs. `25.9°`).
 
-## Technical Documentation & Engineering Notes
-
-To keep this overview concise, detailed signal processing derivations, validation benchmarks, and statistical analyses are organized into dedicated technical documents:
-
-1. **[Spectral Analysis & Zero-Phase Filtering (`docs/01_spectral_analysis_and_filtering.md`)](docs/01_spectral_analysis_and_filtering.md)**  
-   Static gravity calibration, Welch Power Spectral Density (PSD) characterization, cumulative energy analysis, and cutoff sensitivity ($f_c = 1.0\text{ Hz}$ via 4th-order zero-phase Butterworth `filtfilt`).
-2. **[Turn Segmentation & Biomechanical Performance (`docs/02_turn_segmentation_and_biomechanics.md`)](docs/02_turn_segmentation_and_biomechanics.md)**  
-   Coupled edge-switch ($E_k$) and gate-crossing ($P_k$) detection on the leading shank, $250\text{ fps}$ Kinovea video validation, fall/stop outlier rejection, one-way ANOVA benchmarks, elastic recoil dynamics (Lateral Jerk & Whip Effect), and Regular vs. Goofy stance stratification.
-
-Interactive exploration notebooks are available in [`notebooks/`](notebooks/):
-- [`notebooks/02_spectral_analysis_and_filtering.ipynb`](notebooks/02_spectral_analysis_and_filtering.ipynb) — Frequency-domain analysis and filter design across the OPAL cohort.
-- [`notebooks/04_turn_segmentation_visualizer.ipynb`](notebooks/04_turn_segmentation_visualizer.ipynb) — Two-column Backside/Frontside turn inspector, video alignment, and statistical ANOVA.
+> **Data Privacy & Public Demo:** Raw glacier acquisitions (`data/` — `.h5`, `.c3d`, high-speed videos, and metadata CSVs) and the full 6-athlete HTML viewer (`docs/assets/snowboard_mannequin_3d.html`) stay local and git-ignored under athlete privacy agreements. An anonymized 2-run 3D viewer ([`docs/assets/mannequin_demo_3d.html`](docs/assets/mannequin_demo_3d.html)) lets anyone inspect one Pro run and one Amateur run with nominal body dimensions.
 
 ---
 
-## Pipeline Summary & Key Visual Results
+## Scope & Limitations (Read First)
 
-### 1. Sensor Placement & Why Leading-Shank Roll Rate ($\omega_y$)
-On the tibia, the IMU local axes are aligned with **X** (distal along the shaft), **Y** (anterior out of the shin), and **Z** (mediolateral). Because hard-shell alpine boots lock the ankle joint and bindings are canted forward ($45^\circ\text{–}55^\circ$), tilting the leading shank (`shank_l` for Regular, `shank_r` for Goofy) around its anterior **Y-axis ($\omega_y$)** directly captures snowboard edge-to-edge inversion, whereas sagittal flexion-extension ($\omega_z$) does not reverse polarity between Backside and Frontside turns, and proximal segments (`thigh`, `pelvis`, `trunk`) are mechanically damped by knee and hip articulation. Moreover, the leading shank is present across both the 7-IMU full bilateral setup and the streamlined 4-IMU front-leg setup (`atleta_02`, `05`, `06`).
+- **Sample Size (`N = 6` athletes):** The 13 OPAL runs come from 3 Pros and 3 Amateurs. Both turn-level tests (`N = 137` / `N = 156` turns) and run-level tests (`N = 13` runs for RMS slip) treat repeated trials from the same riders as independent observations, so small `p`-values reflect within-cohort consistency rather than population-level independence.
+- **No Optical Knee Ground Truth or RTK-GPS:** Edge-switch timing (`E_k`) was validated against 250 fps Kinovea video (`96.4 ms` MAE across video runs), and gate crossings (`G_k`) matched optical crossings within `+63 ms` Backside / `+110 ms` Frontside on `atleta_03`. By contrast, knee angles (no Vicon system on snow), downhill speed, and dead-reckoned slip angles lack external ground truth.
+- **Standalone `OrientationEKF`:** [`src/orientation_ekf.py`](src/orientation_ekf.py) is a from-scratch 6-state MEKF benchmark evaluated against factory APDM Opal quaternions (`notebooks/07`). Runtime [`JointKinematics`](src/kinematics.py) uses factory 9-DoF Opal quaternions on healthy sensors and triggers bias-compensated `acc + gyr` recovery when static tests fail.
+
+---
+
+## How the Pipeline Works
+
+```mermaid
+flowchart LR
+    RAW["128 Hz Multi-IMU Telemetry<br/>(Shank, Thigh, Pelvis, Trunk)<br/>+ Anthropometry CSV"] --> S1["1. Spectral Analysis<br/>& Butterworth Filter<br/>(fc = 1.0 Hz filtfilt)"]
+    RAW -.->|"Standalone Benchmark"| S3A["OrientationEKF (6-State MEKF on SO(3))<br/>Gravity Gating + Gyro Bias"]
+    S1 --> S2["2. Quaternion Roll (1.0 Hz)<br/>+ Dual-Band PCA (1.5 Hz)<br/>(13 Ek Switches, 12 Gk Gates)"]
+    S2 --> S3B["3. 3D Joint Kinematics<br/>Opal Quats / Fault Recovery<br/>+ Functional Knee PCA & ISB"]
+    S3B --> S4["4. BodyDynamics & High-Pass<br/>Dead Reckoning (v_CoM, Slip β)"]
+```
+
+### 1. Sensor Selection & Low-Pass Filtering ([`src/filter.py`](src/filter.py), [`docs/01`](docs/01_spectral_analysis_and_filtering.md))
+- **Problem:** On packed glacier ice, shin IMUs record 5–45 Hz chatter vibration over the slow 0.25–0.40 Hz full turn cycle (with its second harmonic below 1.0 Hz). Upper-body sensors look smoother, but knee and hip joints damp roll amplitude by more than 50% and add phase lag; in addition, 3 of the 6 riders wore only 4 IMUs with no rear-leg sensor.
+- **Method:** Hard-shell alpine boots couple the front shin rigidly to the front binding, making the leading shank (`shank_l` Regular, `shank_r` Goofy) the best common reference. Welch PSD shows 68–75% of leading-shank roll energy lies below 1.0 Hz, so `ω_y` and `a_z` are filtered with a 4th-order zero-phase Butterworth filter (`filtfilt` at `1.0 Hz`).
+- **Result:** Ice chatter is stripped without phase delay against 250 fps Kinovea video markers.
 
 ![Sensor Placement and Leading Shank Selection](docs/assets/fig00_sensor_placement_and_shank_selection.png)
 
-### 2. Frequency Domain & Cutoff Selection ($f_c = 1.0\text{ Hz}$)
-Raw tibial sensors on hard glacier snow capture broadband stick-slip chattering ($8\text{ – }45\text{ Hz}$) superimposed on the macroscopic turn cycle ($0.3\text{ – }1.0\text{ Hz}$). Welch PSD analysis confirms that over $70\%$ of the leading shank roll rate ($\omega_y$) spectral energy lies below $1.0\text{ Hz}$. Applying a 4th-order zero-phase Butterworth filter at $f_c = 1.0\text{ Hz}$ isolates the 13 alternating edge transitions without phase lag.
+### 2. Turn Segmentation & Binding Alignment ([`src/segmentation.py`](src/segmentation.py), [`docs/02`](docs/02_turn_segmentation_and_biomechanics.md))
+- **Problem:** Reading edge switches directly from raw tibial `ω_y` failed on Goofy riders (`σ = 0.88 s` turn zig-zag) because PGS bindings sit angled forward at 45°–55° and project roll across sensor axes.
+- **Method:** `detect_turns_and_gates()` computes board roll directly from 3D quaternions (`compute_gravity_tilt` filtered at `1.0 Hz`), aligns polarity with `gyr_y`, and selects the alternating `expected_edges=13` race sequence with gates `G1–G12` inside `[25%, 75%]` intervals. Separately, `extract_dual_band_turn_kinematics()` applies 3D PCA on `1.5 Hz` angular velocity to measure wider-band steering rates and high-frequency chatter.
+- **Result:** Goofy duration scatter drops from `σ = 0.88 s` to `σ = 0.28 s`, achieving `96.4 ms` edge-switch MAE against 250 fps video. Entry lateral jerk (`|da_z/dt|` in `T1`) is 40.5% higher in Pros (`p = 3.30e-4`), consistent with loading the board early above the fall line for faster gate exit (`T2`), while within-skill checks show that unstratified Regular-vs.-Goofy gaps were Simpson's Paradox.
 
-![Spectral Analysis and Filter Cutoff](docs/assets/fig01_welch_psd_and_cutoff.png)
+![PCA Turn Segmentation Comparison](docs/assets/fig07_segmentation_comparison_atleta02.png)
 
-*Full derivation, sensor orientation analysis, and cutoff comparison ($5.0, 3.0, 2.0, 1.0, 0.8\text{ Hz}$): [docs/01_spectral_analysis_and_filtering.md](docs/01_spectral_analysis_and_filtering.md).*
+### 3. 3D Joint Angles & Attitude Filtering ([`src/orientation_ekf.py`](src/orientation_ekf.py), [`src/kinematics.py`](src/kinematics.py), [`docs/03`](docs/03_joint_kinematics_and_mekf.md))
+- **Sensor Fault Recovery & Standalone MEKF:** On `atleta_04`, a `+1.81 rad/s` gyro bias caused `thigh_r`'s factory quaternion to diverge continuously. `_get_healthy_quat()` flags pods with static gyro bias above `0.15 rad/s` or static tilt error above `15°` and switches them to bias-corrected `acc + gyr` complementary recovery (`reconstruct_quat_from_acc_gyr`). In parallel, `OrientationEKF` benchmarks a custom 6-state MEKF on `SO(3)` against healthy APDM Opal quaternions, disabling gravity updates during the 57.9% of turns above `±2.5 m/s²` (`~1.25 G`) and cutting median pelvis error from `77.6°` (6-DoF expected yaw drift) to `9.9°` (9-DoF).
+- **Functional Knee Hinge & ISB Upper Body:** Because rotated leg straps cause Cardan crosstalk, `estimate_hinge_axis` finds the dominant rotation axis from the fastest 50% of `ω_rel` via 3x3 PCA (inspired by Seel's functional-axis idea), and `decompose_hinge_swing_twist` separates pure knee flexion (`44.4°–47.3°` run medians on `atleta_01` after applying a nominal `+22°` flexed stance offset). Hip and trunk angles use static-boresighted ISB Cardan `ZXY`/`ZYX`.
+- **Rejected Alternatives:** We retired an open-chain Denavit-Hartenberg UKF (both feet sit locked to one flexing board under 2+ G loads without ZUPT pauses) and rejected Seel's (2014) 2D accelerometer-angle fusion (centripetal zero-crossings cause 360° `atan2` wraps).
 
----
+![Knee Kinematics and Edging Roll](docs/assets/fig05_knee_kinematics_and_edging.png)
 
-### 3. Coupled Edge-Switch ($E_k$) & Gate Passage ($P_k$) Segmentation
-Each giant slalom run consists of 12 turns bounded by **13 edge switches** ($E_1 \dots E_{13}$, alternating extrema of $\omega_y$ on the leading shank) and **12 coupled gate passages** ($P_1 \dots P_{12}$, bounded extrema of mediolateral acceleration $a_z$ within $[E_k, E_{k+1}]$). Benchmarked against $250\text{ fps}$ high-speed video (Kinovea), edge-switch detection achieves a Mean Absolute Error of **$96.4\text{ ms}$**.
+### 4. Speed, G-Load & Dead Reckoning ([`src/dynamics.py`](src/dynamics.py), [`src/dead_reckoning.py`](src/dead_reckoning.py), [`docs/04`](docs/04_carving_dynamics_and_dead_reckoning.md))
+- **Carving Dynamics (`src/dynamics.py`):** To avoid division-by-zero when `ω_yaw` crosses zero, `BodyDynamics` integrates centripetal metrics over `[25%, 75%]` turn windows and blends `0.60 * v_cadence + 0.40 * v_centripetal` (`[7.5, 18.0] m/s`, using `22.5 m` PGS arc length). Pros hold higher G-load (`2.65 G`) at lower yaw rate (`1.78 rad/s`) than Amateurs (`2.03 G`, `2.16 rad/s`, `p = 8.2e-13`) with quieter upper-body rotation (`43.7°` vs. `54.2°`, `p = 2.3e-4`).
+- **Drift-Bounded Dead Reckoning (`src/dead_reckoning.py`):** Rather than faking position observability without GPS, `InertialDeadReckoner` uses nominal `18°` piste slope for projection (with edge-switch tilt as a diagnostic check, cohort median `16.1°`) and removes drift with zero-phase high-pass filters (`0.14 Hz` laterally, `0.12 Hz` on board yaw). Because these cutoffs sit close to slow turn cadence without RTK-GPS tuning, trajectories and RMS slip angles (`16.8°` Pro vs. `25.9°` Amateur, `p = 4.66e-3`) serve as consistent comparative estimates rather than surveyed coordinates.
 
-![Turn Segmentation Overview](docs/assets/fig02_turn_segmentation_overview.png)
+![Advanced Carving Dynamics](docs/assets/fig06_advanced_carving_dynamics.png)
 
----
-
-### 4. World Cup Pro vs. Amateur Biomechanical Benchmark ($N = 137$ Turns)
-After removing 6 anomalous turns ($T_{\text{tot}} \ge 4.0\text{ s}$) caused by mid-course falls and post-finish braking stops, one-way ANOVA reveals how elite riders generate speed and elastic rebound:
-
-![Pro vs Amateur ANOVA Boxplots](docs/assets/fig04_pro_vs_amateur_anova.png)
-
-| Biomechanical Metric | World Cup Pro ($N=72$) | Amateurs ($N=65$) | Difference ($\Delta$) | One-Way ANOVA ($p$-value) |
-| :--- | :---: | :---: | :---: | :--- |
-| **Total Turn Duration ($T_{\text{tot}}$)** | **$1.72 \pm 0.48\text{ s}$** | **$2.46 \pm 0.60\text{ s}$** | $-30.1\%$ | $p = 7.67 \times 10^{-13}$ *** |
-| **Gate Entry Phase ($T_1: E_k \to P_k$)** | **$0.79 \pm 0.45\text{ s}$** | **$1.06 \pm 0.48\text{ s}$** | $-25.5\%$ | $p = 7.58 \times 10^{-4}$ *** |
-| **Gate Exit Phase ($T_2: P_k \to E_{k+1}$)** | **$0.93 \pm 0.40\text{ s}$** | **$1.40 \pm 0.58\text{ s}$** | $-33.6\%$ | $p = 1.97 \times 10^{-7}$ *** |
-| **Peak Roll Rate ($|\omega_y|$)** | **$1.91 \pm 0.57\text{ rad/s}$** | **$1.58 \pm 0.40\text{ rad/s}$** | $+20.9\%$ | $p = 1.13 \times 10^{-4}$ *** |
-| **Pre-Gate Lateral Jerk ($|da_z/dt|$ in $T_1$)** | **$7.62 \pm 4.38\text{ m/s}^3$** | **$5.43 \pm 1.96\text{ m/s}^3$** | $+40.5\%$ | $p = 3.30 \times 10^{-4}$ *** |
-| **Post-Gate Roll Accel. ($|\alpha_y|$ in $T_2$)** | **$4.31 \pm 1.54\text{ rad/s}^2$** | **$3.48 \pm 1.50\text{ rad/s}^2$** | $+23.9\%$ | $p = 1.97 \times 10^{-3}$ ** |
-
-- **Early Edge Loading & Elastic Recoil**: Professionals exhibit a **+40.5% higher lateral jerk in $T_1$** ($p = 0.00033$), bending the snowboard above the fall line to store elastic strain energy before the gate. Immediately after $P_k$, rapid unloading releases the board's camber (*whip effect*), driving roll acceleration to $4.31\text{ rad/s}^2$ in $T_2$ and cutting exit duration by half a second compared to amateurs who skid sideways below the gate.
-- **Stance Independence (Simpson's Paradox)**: Within the World Cup group, Regular ($1.74 \pm 0.23\text{ s}$) and Goofy ($1.67 \pm 0.77\text{ s}$) riders show identical turn timing ($p = 0.583$). Apparent pooled differences are entirely explained by group composition (73% Pro in Regular vs. 66% Amateur in Goofy).
-
-*Detailed tables and biomechanical discussion: [docs/02_turn_segmentation_and_biomechanics.md](docs/02_turn_segmentation_and_biomechanics.md).*
+![Dead Reckoning Birdseye and Slip Angle](docs/assets/fig08_dead_reckoning_birdseye_and_slip.png)
 
 ---
 
-## Sensor Systems & Experimental Cohort
+## Cohort Benchmarks
 
-| System | Native $f_s$ | Target $f_s$ | Format | IMUs / Subject | Cohort |
+| Metric | Sample | World Cup Pro | Amateurs | Difference | Significance |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **APDM Opal** | 128 Hz | 128 Hz | HDF5 (`.h5`) | 4 or 7 IMUs | `atleta_01` – `atleta_06` (3 Pro, 3 Amateur) |
-| **Cometa Wave Track** | 2000 Hz | 285 Hz | C3D (`.c3d`) | 8 IMUs | `atleta_07` – `atleta_12` (4 Pro, 2 Amateur) |
+| **Turn Duration (`T_tot`)** | `N = 137` baseline turns * | **1.72 ± 0.48 s** | **2.46 ± 0.60 s** | -30.1% | `p = 7.67e-13` *** |
+| **Gate Entry (`T1`: `Ek -> Gk`)** | `N = 137` baseline turns * | **0.79 ± 0.45 s** | **1.06 ± 0.48 s** | -25.5% | `p = 7.58e-4` *** |
+| **Gate Exit (`T2`: `Gk -> Ek+1`)** | `N = 137` baseline turns * | **0.93 ± 0.40 s** | **1.40 ± 0.58 s** | -33.6% | `p = 1.97e-7` *** |
+| **Pre-Gate Lateral Jerk (`\|da_z/dt\|`)** | `N = 134` Jerk-valid * | **7.62 ± 4.38 m/s³** | **5.43 ± 1.96 m/s³** | +40.5% | `p = 3.30e-4` *** |
+| **Peak Carving G-Load (`G_peak`)** | `N = 156` turns (13 runs) | **2.65 G** | **2.03 G** | +30.5% | `p = 8.2e-13` *** |
+| **Carving Slip Angle (`β_slip, RMS`)** | `N = 13` runs (6 riders) | **16.8°** | **25.9°** | -35.1% | `p = 4.66e-3` ** |
+
+<sub>* The ANOVA timing rows preserve the 12-run baseline benchmark (143 legacy turns minus 6 fall/stop outliers >= 4.0 s -> `N = 137`: 72 Pro, 65 Amateur); the quaternion-aligned `detect_turns()` captures all 12 turns across all 13 OPAL runs (`N = 156`: 84 Pro, 72 Amateur). Turn- and run-level tests treat repeated observations per rider as independent (`N = 6` athletes total).</sub>
 
 ---
 
-## Repository Architecture
+## Interactive 3D Viewer & Notebooks
+
+- **Public Anonymized 3D Viewer ([`docs/assets/mannequin_demo_3d.html`](docs/assets/mannequin_demo_3d.html)):** Standalone Three.js viewer (`< 1 MB`) with 2 anonymized runs (`World Cup Pro (Regular)` vs. `Amateur (Goofy)`), 3D functional knee + ISB posture, per-DoF toggles, an `18°` slope grid, and live telemetry. Download the raw HTML from GitHub or build locally with data:
+
+```bash
+.venv/bin/python scripts/build_mannequin_viewer.py --public-demo   # Public 2-run anonymized demo
+.venv/bin/python scripts/build_mannequin_viewer.py                 # Full 19-clip local viewer (git-ignored)
+```
+
+- **Executed Notebooks ([`notebooks/`](notebooks/)):** 7 executed notebooks with saved plots (limited to representative Pro vs. Amateur examples where raw streams appear) and `Open in Colab` / `nbviewer` links:
+  - `01_visualize_atleta_01.ipynb` — Interactive Fourier-series & Butterworth low-pass lab
+  - `02_spectral_analysis_and_filtering.ipynb` — Welch PSD & cutoff evaluation
+  - `03_turn_segmentation_validation.ipynb` — Turn segmentation vs. 250 fps Kinovea video
+  - `04_turn_segmentation_visualizer.ipynb` — Four-phase ANOVA & outlier rejection
+  - `05_joint_kinematics_analysis.ipynb` — Functional knee / ISB Cardan angles & cohort ROM
+  - `06_dead_reckoning_analysis.ipynb` — High-pass dead reckoning, slope check & slip angle
+  - `07_orientation_ekf_benchmark.ipynb` — 6-DoF vs. 9-DoF MEKF attitude & gyro bias recovery
+
+---
+
+## Repository Layout
 
 ```text
 .
 ├── docs/
-│   ├── 01_spectral_analysis_and_filtering.md      # PSD & zero-phase filter design notes
-│   ├── 02_turn_segmentation_and_biomechanics.md   # Segmentation, Kinovea validation & ANOVA
-│   └── assets/                                    # Generated figures for documentation
-├── notebooks/
-│   ├── 02_spectral_analysis_and_filtering.ipynb   # Spectral & cutoff exploration notebook
-│   └── 04_turn_segmentation_visualizer.ipynb      # Turn inspector & statistical analysis
+│   ├── 01_spectral_analysis_and_filtering.md       # Sensor placement, Welch PSD & filtfilt
+│   ├── 02_turn_segmentation_and_biomechanics.md    # Kinovea validation, ANOVA & Simpson's Paradox
+│   ├── 03_joint_kinematics_and_mekf.md             # 6-state MEKF + functional/ISB kinematics
+│   ├── 04_carving_dynamics_and_dead_reckoning.md   # Carving dynamics, slope check & 0.14 Hz HP track
+│   └── assets/                                     # Figures (fig00..fig08), GIF & public 3D demo HTML
+│       └── mannequin_demo_3d.html
+├── notebooks/                                      # 7 executed notebooks (01..07) with Colab/nbviewer
 ├── scripts/
-│   ├── debug_athlete.py                           # CLI inspection utility for athlete trials
-│   └── test_filter.py                             # CLI verification for filter & segmentation
+│   ├── analyze_dead_reckoning.py                   # Figure 08 dead-reckoning & slip benchmark
+│   ├── analyze_joint_kinematics.py                 # Figure 05 knee/hip/trunk kinematics benchmark
+│   ├── audit_pipeline_invariants.py                # End-to-end numerical invariant checker
+│   ├── build_mannequin_viewer.py                   # Three.js 3D viewer builder (--public-demo / local)
+│   ├── generate_mannequin_preview_gif.py           # Chase-cam Three.js GIF recorder (Chromium + ffmpeg)
+│   ├── plot_carving_dynamics.py                    # Figure 06 carving G-load & yaw benchmark
+│   └── plot_segmentation_comparison.py             # Figure 07 athlete turn segmentation comparison
 ├── src/
-│   ├── models.py                                  # Dataclasses: Athlete, TrialData, ImuReading
-│   ├── loader.py                                  # HDF5/CSV lazy ingestion and slicing
-│   ├── filter.py                                  # Zero-phase Butterworth low-pass filtering
-│   └── segmentation.py                            # 13-edge / 12-gate turn segmentation engine
-├── tests/
-│   └── test_segmentation.py                       # Automated pytest suite across OPAL cohort
-├── pytest.ini                                     # Test runner configuration
-├── requirements.txt                               # Python dependencies
+│   ├── models.py                                   # Dataclasses: Athlete, TrialData, ImuReading
+│   ├── loader.py                                   # HDF5/C3D/CSV lazy ingestion & anthropometry
+│   ├── filter.py                                   # Zero-phase Butterworth low-pass filtering
+│   ├── segmentation.py                             # Turn segmentation & 3D PCA dual-band kinematics
+│   ├── kinematics.py                               # Fault recovery, functional knee axis & ISB ZXY
+│   ├── orientation_ekf.py                          # Standalone 6-state MEKF quaternion & bias filter
+│   ├── dynamics.py                                 # World-frame G-load, centripetal v_CoM & yaw rate
+│   └── dead_reckoning.py                           # Slope diagnostic & 0.14 Hz HP dead reckoning
+├── tests/                                          # 11 synthetic + 6 OPAL data-gated tests (pytest)
+├── pytest.ini
+├── requirements.txt
 └── README.md
 ```
 
 ---
 
-## Quickstart
-
-### 1. Environment Setup
+## Quickstart & Testing
 
 ```bash
-git clone <repo-url>
-cd "Progetto 1 — Snowboard World Cup Telemetry & Dead Reckoning"
+git clone https://github.com/AndreaFerroni/snowboard-imu-kinematics.git
+cd snowboard-imu-kinematics
+python -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-pytest
+
+# Without local data/: runs all 11 synthetic tests (skips 6 OPAL data tests cleanly)
+# With local data/: runs all 17 tests
+pytest -v
 ```
 
-### 2. Loading Telemetry & Running Turn Segmentation
+### Runnable Synthetic Example (Works Without `data/`)
 
 ```python
-from src.loader import DataLoader
-from src.segmentation import detect_turns_and_gates
+import numpy as np
+from src.models import ImuReading, TrialData
+from src.segmentation import detect_turns
+from src.dynamics import BodyDynamics, GRAVITY_MS2
+from src.dead_reckoning import InertialDeadReckoner
 
-loader = DataLoader(data_root="data")
-athlete = loader.load_athlete("atleta_01")
-trial = athlete["discesa_1"]
+fs, f_turn = 128.0, 0.30
+t = np.arange(int(28.0 * fs)) / fs
+wy = 2.0 * np.cos(2.0 * np.pi * f_turn * (t - 1.5))
+az = -4.0 * np.sin(2.0 * np.pi * f_turn * (t - 1.5))
+q_id = np.tile([1.0, 0.0, 0.0, 0.0], (len(t), 1))
 
-# Extract 13 alternating edge switches, 12 gate crossings, and T1/T2 phase timings
-turns, edge_indices, gate_indices = detect_turns_and_gates(trial, stance=athlete.stance)
-
-for t in turns[:4]:
-    print(
-        f"Turn {t.turn_index:02d} ({t.turn_type:9s}) | "
-        f"T1: {t.t1_entry:.2f}s | T2: {t.t2_exit:.2f}s | "
-        f"Duration: {t.duration:.2f}s | Peak |wy|: {abs(t.peak_roll_rate):.2f} rad/s"
-    )
+trial = TrialData(
+    trial_name="synthetic_slalom",
+    athlete_id="demo",
+    sensors={
+        "shank_l": ImuReading(sensor_id="shank_l", fs=fs, time=t, quat=q_id,
+                              acc=np.column_stack([np.full_like(t, -GRAVITY_MS2), 0*t, az]),
+                              gyr=np.column_stack([0*t, wy, 0*t])),
+        "pelvis": ImuReading(sensor_id="pelvis", fs=fs, time=t, quat=q_id,
+                             acc=np.column_stack([-az, 0*t, np.full_like(t, GRAVITY_MS2)]),
+                             gyr=np.column_stack([0*t, wy, 1.4*np.sin(2.0*np.pi*f_turn*(t - 1.5))])),
+    },
+)
+turns = detect_turns(trial, stance="regular")
+dyn = BodyDynamics(trial, stance="regular").process(turns=turns)
+dr = InertialDeadReckoner(fs=fs).process(dyn, turns=turns)
+print(f"Turns: {len(turns)} | Downhill: {dr.x_piste_m[-1]:.1f} m | RMS Slip: {dr.slip_rms_deg:.1f} deg")
 ```
+
+With local OPAL data under `data/`, replace `trial` with `DataLoader("data").load_athlete("atleta_01")["discesa_1"]` and pass `JointKinematics(...).process().shank_edging_roll_deg`.
 
 ---
 
 ## License
 
-Research and portfolio project. Raw experimental telemetry files (`.h5`, `.c3d`, and subject metadata CSVs) remain strictly local and untracked in accordance with athlete privacy agreements.
+Research and portfolio project. Raw experimental telemetry files (`.h5`, `.c3d`, subject metadata CSVs) and locally exported full-cohort viewers (`docs/assets/snowboard_mannequin_3d.html`) remain strictly local and untracked under athlete privacy agreements.

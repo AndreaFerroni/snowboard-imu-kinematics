@@ -55,6 +55,11 @@ class DataLoader:
             # 2. Slice calibrated streams between start_idx and end_idx
             acc = sensor_grp["Accelerometers"][start_idx:end_idx, :]
             gyr = sensor_grp["Gyroscopes"][start_idx:end_idx, :]
+            mag = (
+                sensor_grp["Magnetometers"][start_idx:end_idx, :]
+                if "Magnetometers" in sensor_grp
+                else None
+            )
             quat = sensor_grp["Orientation"][start_idx:end_idx, :]
 
             # 3. Instantiate ImuReading and store it under its anatomical segment name
@@ -62,9 +67,10 @@ class DataLoader:
                 sensor_id=seg_name,   # e.g. "trunk"
                 fs=fs,
                 time=time_array,
-                acc = acc,
-                gyr = gyr,
-                quat = quat
+                acc=acc,
+                gyr=gyr,
+                mag=mag,
+                quat=quat,
             )
         return sensors_dict
 
@@ -134,14 +140,38 @@ class DataLoader:
         
         row = athlete_rows.iloc[0]
 
+        def _opt_float(col: str) -> float | None:
+            val = row.get(col)
+            return float(val) if pd.notna(val) else None
+
+        imu_dist_cols = {
+            "shank_r": "imu_shank_r_cm",
+            "thigh_r": "imu_thigh_r_cm",
+            "shank_l": "imu_shank_l_cm",
+            "thigh_l": "imu_thigh_l_cm",
+            "pelvis_c7": "imu_pelvis_c7_cm",
+            "trunk_ij": "imu_trunk_ij_cm",
+        }
+        imu_distances = {
+            k: float(row[col])
+            for k, col in imu_dist_cols.items()
+            if col in row and pd.notna(row[col])
+        }
+
         athlete = Athlete(
-            athlete_id = row["athlete_id"],
-            category = row["category"],
-            sex = row["sex"],
-            age_years = int(row["age_years"]),
-            height_m =  float(row["height_m"]),
-            weight_kg = float(row["weight_kg"]),
-            stance = row["stance"]
+            athlete_id=row["athlete_id"],
+            category=row["category"],
+            sex=row["sex"],
+            age_years=int(row["age_years"]),
+            height_m=float(row["height_m"]),
+            weight_kg=float(row["weight_kg"]),
+            stance=row["stance"],
+            shank_length_cm=_opt_float("shank_length_cm"),
+            thigh_length_cm=_opt_float("thigh_length_cm"),
+            trunk_length_cm=_opt_float("trunk_length_cm"),
+            head_length_cm=_opt_float("head_length_cm"),
+            binding_distance_cm=_opt_float("binding_distance_cm"),
+            imu_distances_cm=imu_distances,
         )
 
         # Load all trials for this athlete from the index

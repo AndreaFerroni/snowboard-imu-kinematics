@@ -115,6 +115,12 @@ class Athlete:
     weight_kg: float
     stance: Literal["regular", "goofy"]
     trials: Dict[str, TrialData] = field(default_factory=dict)
+    shank_length_cm: Optional[float] = None
+    thigh_length_cm: Optional[float] = None
+    trunk_length_cm: Optional[float] = None
+    head_length_cm: Optional[float] = None
+    binding_distance_cm: Optional[float] = None
+    imu_distances_cm: Dict[str, float] = field(default_factory=dict)
 
     def __getitem__(self, trial_name: str) -> TrialData:
         """Allows dictionary-like access: athlete['discesa_1'] instead of athlete.trials['discesa_1']."""
