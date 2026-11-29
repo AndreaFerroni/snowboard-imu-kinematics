@@ -1,9 +1,13 @@
 # Snowboard World Cup Telemetry & Inertial Dead Reckoning
 
+[![CI](https://github.com/AndreaFerroni/snowboard-imu-kinematics/actions/workflows/ci.yml/badge.svg)](https://github.com/AndreaFerroni/snowboard-imu-kinematics/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Tests](https://img.shields.io/badge/Tests-17%20passed%20(11%20synthetic%20%2B%206%20OPAL)-success.svg)](tests/)
 [![Architecture](https://img.shields.io/badge/Kinematics-MEKF%20%2B%20Functional%20Hinge-2ea043.svg)](docs/03_joint_kinematics_and_mekf.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Domain](https://img.shields.io/badge/Domain-Inertial%20Biomechanics-orange.svg)
+
+> **[Live Interactive 3D Telemetry Demo](https://andreaferroni.github.io/demos/snowboard-3d.html)** · **[Portfolio Hub](https://andreaferroni.github.io/)**
 
 This project reconstructs 3D joint angles, carving loads, and slalom trajectories from 128 Hz wearable IMUs recorded on the Val Senales glacier. The dataset covers 6 APDM Opal riders (3 World Cup professionals and 3 skilled amateurs) across 13 timed Parallel Giant Slalom (PGS) descents.
 
@@ -82,7 +86,7 @@ flowchart LR
 
 ## Interactive 3D Viewer & Notebooks
 
-- **Public Anonymized 3D Viewer ([`docs/assets/mannequin_demo_3d.html`](docs/assets/mannequin_demo_3d.html)):** Standalone Three.js viewer (`< 1 MB`) with 2 anonymized runs (`World Cup Pro (Regular)` vs. `Amateur (Goofy)`), 3D functional knee + ISB posture, per-DoF toggles, an `18°` slope grid, and live telemetry. Download the raw HTML from GitHub or build locally with data:
+- **Public Anonymized 3D Viewer ([Live in Browser](https://andreaferroni.github.io/demos/snowboard-3d.html) · [`docs/assets/mannequin_demo_3d.html`](docs/assets/mannequin_demo_3d.html)):** Standalone Three.js viewer (`< 1 MB`) with 2 anonymized runs (`World Cup Pro (Regular)` vs. `Amateur (Goofy)`), 3D functional knee + ISB posture, per-DoF toggles, an `18°` slope grid, and live telemetry. [Launch the live 3D viewer directly in your browser](https://andreaferroni.github.io/demos/snowboard-3d.html), download the raw HTML from GitHub, or build locally with data:
 
 ```bash
 .venv/bin/python scripts/build_mannequin_viewer.py --public-demo   # Public 2-run anonymized demo
@@ -190,4 +194,4 @@ With local OPAL data under `data/`, replace `trial` with `DataLoader("data").loa
 
 ## License
 
-Research and portfolio project. Raw experimental telemetry files (`.h5`, `.c3d`, subject metadata CSVs) and locally exported full-cohort viewers (`docs/assets/snowboard_mannequin_3d.html`) remain strictly local and untracked under athlete privacy agreements.
+Source code and documentation are released under the [MIT License](LICENSE). Raw experimental telemetry files (`.h5`, `.c3d`, subject metadata CSVs) and locally exported full-cohort viewers (`docs/assets/snowboard_mannequin_3d.html`) remain strictly local and untracked under athlete privacy agreements.
