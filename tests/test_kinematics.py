@@ -280,3 +280,39 @@ def test_trunk_forward_flexion_sign_and_crosstalk_free_synthetic():
 
     angles = JointKinematics(dyn, stance="regular", static_trial=stat).compute_trunk_angles()
     np.testing.assert_allclose(np.median(angles, axis=0), [30.0, 0.0, 35.0], atol=0.5)
+
+
+@pytest.mark.skipif(not DATA_AVAILABLE, reason="Local data directory not available")
+def test_goofy_athletes_kinematics_and_atleta04_recovery():
+    """
+    Verifies uniform ISB lower-limb & pelvis calibration for Goofy riders
+    (atleta_02, atleta_05) and 9-DoF MEKF recovery on faulted athlete atleta_04.
+    """
+    from src.loader import DataLoader
+
+    loader = DataLoader(data_root=DATA_DIR)
+
+    for athlete_id in ("atleta_02", "atleta_05"):
+        ath = loader.load_athlete(athlete_id)
+        assert ath.stance == "goofy"
+        res = JointKinematics(
+            ath["discesa_1"], stance=ath.stance, static_trial=ath["statica"]
+        ).process()
+        assert res.knee_angles_deg is not None
+        assert res.hip_angles_deg is not None
+        assert res.trunk_angles_deg is not None
+        assert float(np.median(res.knee_angles_deg[:, 0])) > 10.0
+        assert float(np.median(res.hip_angles_deg[:, 0])) > 40.0
+        # Goofy riders angle trunk laterally to the right (+X anterior axis) during turns
+        assert float(np.median(res.trunk_angles_deg[:, 1])) > 10.0
+
+    ath4 = loader.load_athlete("atleta_04")
+    assert ath4.stance == "goofy"
+    res4 = JointKinematics(
+        ath4["discesa_1"], stance=ath4.stance, static_trial=ath4["statica"]
+    ).process()
+    assert res4.knee_angles_deg is not None
+    assert res4.hip_angles_deg is not None
+    assert float(np.median(res4.knee_angles_deg[:, 0])) > 5.0
+    assert float(np.median(res4.hip_angles_deg[:, 0])) > 30.0
+    assert abs(float(np.median(res4.hip_angles_deg[:, 2]))) < 15.0

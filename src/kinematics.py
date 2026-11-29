@@ -133,6 +133,20 @@ SENSOR_TO_ANATOMICAL_QUAT: Dict[str, np.ndarray] = {
     for sensor, mat in SENSOR_TO_ANATOMICAL_ROTATIONS.items()
 }
 
+# True uniform anatomical ISB bases for 3D joint/trunk decomposition:
+# Every segment uses [+X_A Anterior, +Y_A Superior, +Z_A Right] (det = +1).
+# Unlike SENSOR_TO_ANATOMICAL_ROTATIONS (kept untouched for legacy/segmentation),
+# this corrects the mirrored lateral sensor orientation on left vs right lower limbs.
+_TRUE_ISB_ROTATIONS: Dict[str, np.ndarray] = {
+    "thigh_l": np.array([[0, -1, 0], [-1, 0, 0], [0, 0, -1]], dtype=float),
+    "shank_l": np.array([[0, -1, 0], [-1, 0, 0], [0, 0, -1]], dtype=float),
+    "foot_front": np.array([[0, -1, 0], [-1, 0, 0], [0, 0, -1]], dtype=float),
+    "thigh_r": np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]], dtype=float),
+    "shank_r": np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]], dtype=float),
+    "trunk": np.array([[0, 1, 0], [0, 0, 1], [1, 0, 0]], dtype=float),
+    "pelvis": np.array([[0, 0, 1], [0, 1, 0], [-1, 0, 0]], dtype=float),
+}
+
 
 def align_sensor_to_anatomical(
     quat_scalar_first: np.ndarray,
@@ -367,18 +381,26 @@ def reconstruct_quat_from_acc_gyr(
     return normalize_quaternions(quats)
 
 
-def estimate_hinge_axis(q_rel: np.ndarray, fs: float, top_fraction: float = 0.5) -> np.ndarray:
+def estimate_hinge_axis(
+    q_rel: np.ndarray,
+    fs: float,
+    top_fraction: float = 0.5,
+    max_tilt_deg: float = 20.0,
+) -> np.ndarray:
     """
     Functional hinge-axis estimation (Seel-style, PCA variant).
 
     The relative angular velocity of a hinge-like joint (knee) is dominated by rotation
     about one fixed axis expressed in the proximal frame. We take the dominant eigenvector
     of sum(w w^T) over the fastest `top_fraction` of samples. Sign is fixed so the axis
-    has a positive component along +Z_A (mediolateral flexion axis, flexion > 0).
+    has a positive component along +Z_A (mediolateral flexion axis), and tilt from
+    [0, 0, 1] is bounded to `max_tilt_deg` to prevent runaway drift into longitudinal yaw.
 
     Args:
         q_rel: (N, 4) relative quaternion [w, x, y, z] (distal w.r.t. proximal, proximal frame).
         fs: sampling rate [Hz].
+        top_fraction: fraction of fastest samples used in PCA.
+        max_tilt_deg: maximum cone half-angle away from +Z_A [deg].
     Returns:
         Unit vector (3,) in the proximal anatomical frame.
     """
@@ -395,7 +417,14 @@ def estimate_hinge_axis(q_rel: np.ndarray, fs: float, top_fraction: float = 0.5)
     axis = evecs[:, -1]
     if axis[2] < 0:
         axis = -axis
-    return axis / np.linalg.norm(axis)
+    axis = axis / np.linalg.norm(axis)
+    xy_norm = float(np.hypot(axis[0], axis[1]))
+    sin_max = float(np.sin(np.deg2rad(max_tilt_deg)))
+    if max_tilt_deg < 90.0 and xy_norm > sin_max:
+        cos_max = float(np.cos(np.deg2rad(max_tilt_deg)))
+        scale = sin_max / xy_norm
+        axis = np.array([axis[0] * scale, axis[1] * scale, cos_max], dtype=float)
+    return axis
 
 
 def decompose_hinge_swing_twist(q_rel: np.ndarray, axis: np.ndarray) -> np.ndarray:
@@ -462,9 +491,12 @@ class JointKinematics:
 
     def _get_healthy_quat(self, sensor_key: str, trial_obj: TrialData) -> tuple[np.ndarray, bool]:
         """
-        Returns (quat_wxyz, was_reconstructed).
+        Returns (quat_wxyz, needs_yaw_align).
         Automatically repairs sensors whose static trial shows a corrupted gyro bias
         (||mean(gyr)|| > 0.15 rad/s) or quaternion-vs-gravity mismatch (> 15 deg).
+        When valid magnetometer data is present, runs high-G-gated 9-DoF OrientationEKF
+        (already Magnetic North aligned -> needs_yaw_align=False); falls back to 6-DoF
+        yaw-free acc+gyr reconstruction (needs_yaw_align=True) only when mag is absent.
         """
         cache_key = (id(trial_obj), sensor_key)
         if cache_key in self._quat_cache:
@@ -490,8 +522,33 @@ class JointKinematics:
                         needs_repair = True
 
         if needs_repair and sens.acc is not None and sens.gyr is not None:
-            q_fixed = reconstruct_quat_from_acc_gyr(sens.acc, sens.gyr - gyr_bias, sens.fs)
-            res = (q_fixed, True)
+            has_valid_mag = (
+                sens.mag is not None
+                and len(sens.mag) == len(sens.acc)
+                and np.all(np.isfinite(sens.mag))
+                and float(np.median(np.linalg.norm(sens.mag, axis=1))) > 1e-6
+            )
+            if has_valid_mag:
+                from src.orientation_ekf import OrientationEKF
+
+                ekf = OrientationEKF(
+                    fs=float(sens.fs),
+                    sigma_gyro_rads=0.008,
+                    sigma_acc_base=0.8,
+                    acc_dyn_gain=5.0,
+                    acc_gate_ms2=0.6,
+                    sigma_mag=0.8,
+                )
+                q_fixed = ekf.process(
+                    acc=sens.acc,
+                    gyr=sens.gyr,
+                    mag=sens.mag,
+                    initial_bias_rads=gyr_bias,
+                ).quat_wxyz
+                res = (q_fixed, False)
+            else:
+                q_fixed = reconstruct_quat_from_acc_gyr(sens.acc, sens.gyr - gyr_bias, sens.fs)
+                res = (q_fixed, True)
         else:
             res = (sens.quat, False)
 
@@ -506,13 +563,15 @@ class JointKinematics:
         partner_key: str,
     ) -> np.ndarray:
         """
-        Rotates a yaw-free reconstructed quaternion around world +Z so its anatomical
+        Rotates a reconstructed quaternion around world +Z so its true anatomical
         Anterior axis (+X_A) matches the healthy partner sensor's heading at t=0.
         """
-        q_rec_a = align_sensor_to_anatomical(q_rec_raw, rec_key)
-        q_part_a = align_sensor_to_anatomical(q_partner_raw, partner_key)
-        ant_rec = R.from_quat(to_scipy_quat(q_rec_a[0])).apply([1.0, 0.0, 0.0])
-        ant_part = R.from_quat(to_scipy_quat(q_part_a[0])).apply([1.0, 0.0, 0.0])
+        r_rec_isb = R.from_matrix(_TRUE_ISB_ROTATIONS.get(rec_key, np.eye(3)))
+        r_part_isb = R.from_matrix(_TRUE_ISB_ROTATIONS.get(partner_key, np.eye(3)))
+        r_rec_a0 = R.from_quat(to_scipy_quat(normalize_quaternions(q_rec_raw[0]))) * r_rec_isb
+        r_part_a0 = R.from_quat(to_scipy_quat(normalize_quaternions(q_partner_raw[0]))) * r_part_isb
+        ant_rec = r_rec_a0.apply([1.0, 0.0, 0.0])
+        ant_part = r_part_a0.apply([1.0, 0.0, 0.0])
         delta_yaw = float(np.arctan2(ant_part[1], ant_part[0]) - np.arctan2(ant_rec[1], ant_rec[0]))
         r_z = R.from_rotvec([0.0, 0.0, delta_yaw])
         r_all = r_z * R.from_quat(to_scipy_quat(normalize_quaternions(q_rec_raw)))
@@ -600,25 +659,128 @@ class JointKinematics:
 
         return decompose_cardan_zxy(q_rel, degrees=True)
 
+    def _get_static_calibrated_rotations(
+        self,
+        prox_key: str,
+        dist_key: str,
+    ) -> Tuple[R, R]:
+        """
+        Loads healthy (repaired if faulted) proximal and distal orientations in `self.trial`
+        and maps them onto a shared uniform gravity-aligned anatomical neutral frame
+        N = [+X Anterior, +Y Superior, +Z Right] via per-segment static calibration.
+        Falls back to `_TRUE_ISB_ROTATIONS` uncalibrated alignment when `static_trial`
+        lacks the required sensors.
+        """
+        if prox_key not in self.trial.sensors or dist_key not in self.trial.sensors:
+            raise KeyError(
+                f"Missing required sensors: '{prox_key}' and/or '{dist_key}' "
+                f"(available: {self.trial.sensor_names})"
+            )
+
+        q_prox_raw, prox_rec = self._get_healthy_quat(prox_key, self.trial)
+        q_dist_raw, dist_rec = self._get_healthy_quat(dist_key, self.trial)
+        if q_prox_raw is None or q_dist_raw is None:
+            raise ValueError(f"Quaternions not available for '{prox_key}' / '{dist_key}'")
+
+        if prox_rec and not dist_rec:
+            q_prox_raw = self._align_reconstructed_yaw_to_partner(
+                q_prox_raw, prox_key, q_dist_raw, dist_key
+            )
+        elif dist_rec and not prox_rec:
+            q_dist_raw = self._align_reconstructed_yaw_to_partner(
+                q_dist_raw, dist_key, q_prox_raw, prox_key
+            )
+
+        r_prox_dyn = R.from_quat(to_scipy_quat(normalize_quaternions(q_prox_raw)))
+        r_dist_dyn = R.from_quat(to_scipy_quat(normalize_quaternions(q_dist_raw)))
+
+        if (
+            self.static_trial is not None
+            and prox_key in self.static_trial.sensors
+            and dist_key in self.static_trial.sensors
+        ):
+            qs_prox_raw, sp_rec = self._get_healthy_quat(prox_key, self.static_trial)
+            qs_dist_raw, sd_rec = self._get_healthy_quat(dist_key, self.static_trial)
+            if qs_prox_raw is not None and qs_dist_raw is not None:
+                if sp_rec and not sd_rec:
+                    qs_prox_raw = self._align_reconstructed_yaw_to_partner(
+                        qs_prox_raw, prox_key, qs_dist_raw, dist_key
+                    )
+                elif sd_rec and not sp_rec:
+                    qs_dist_raw = self._align_reconstructed_yaw_to_partner(
+                        qs_dist_raw, dist_key, qs_prox_raw, prox_key
+                    )
+
+                r_prox_stat = R.from_quat(to_scipy_quat(compute_mean_quaternion(qs_prox_raw)))
+                r_dist_stat = R.from_quat(to_scipy_quat(compute_mean_quaternion(qs_dist_raw)))
+
+                # Anchor neutral Anterior horizontal heading on pelvis (preferred), else trunk, else prox_key
+                anchor_key = prox_key
+                r_anchor_stat = r_prox_stat
+                for cand in ("pelvis", "trunk", prox_key):
+                    if cand == prox_key:
+                        anchor_key = prox_key
+                        r_anchor_stat = r_prox_stat
+                        break
+                    if cand in self.static_trial.sensors:
+                        q_cand, cand_rec = self._get_healthy_quat(cand, self.static_trial)
+                        if q_cand is not None and not cand_rec:
+                            anchor_key = cand
+                            r_anchor_stat = R.from_quat(to_scipy_quat(compute_mean_quaternion(q_cand)))
+                            break
+
+                r_anchor_isb = R.from_matrix(_TRUE_ISB_ROTATIONS.get(anchor_key, np.eye(3)))
+                x_fwd = (r_anchor_stat * r_anchor_isb).apply([1.0, 0.0, 0.0])
+                x_fwd[2] = 0.0
+                norm_fwd = float(np.linalg.norm(x_fwd))
+                x_fwd = (x_fwd / norm_fwd) if norm_fwd > 1e-6 else np.array([1.0, 0.0, 0.0])
+                y_up = np.array([0.0, 0.0, 1.0])
+                z_right = np.cross(x_fwd, y_up)
+                z_right /= float(np.linalg.norm(z_right))
+                r_g_n = R.from_matrix(np.column_stack([x_fwd, y_up, z_right]))
+
+                r_prox_cal = r_prox_dyn * (r_prox_stat.inv() * r_g_n)
+                r_dist_cal = r_dist_dyn * (r_dist_stat.inv() * r_g_n)
+                return r_prox_cal, r_dist_cal
+
+        r_prox_isb = R.from_matrix(_TRUE_ISB_ROTATIONS.get(prox_key, np.eye(3)))
+        r_dist_isb = R.from_matrix(_TRUE_ISB_ROTATIONS.get(dist_key, np.eye(3)))
+        return r_prox_dyn * r_prox_isb, r_dist_dyn * r_dist_isb
+
     def compute_knee_angles(self, side: Optional[str] = None) -> np.ndarray:
         """
         Computes 3D knee joint angles for the specified side ('l', 'r', or None for leading).
 
         Returns:
-            Array of shape (N, 3) in degrees: [Flexion/Extension, Abduction/Adduction, Int/Ext Rotation].
+            Array of shape (N, 3) in degrees: [Flexion/Extension (+ Flex), Abduction/Adduction, Int/Ext Rotation].
         """
         target_side = side or self.leading_side
-        return self._compute_joint_angles(f"thigh_{target_side}", f"shank_{target_side}", hinge=True)
+        prox_key = f"thigh_{target_side}"
+        dist_key = f"shank_{target_side}"
+        r_prox_cal, r_dist_cal = self._get_static_calibrated_rotations(prox_key, dist_key)
+        q_rel = from_scipy_quat((r_prox_cal.inv() * r_dist_cal).as_quat())
+        fs = float(self.trial[prox_key].fs)
+        axis = estimate_hinge_axis(q_rel, fs)
+        angles = decompose_hinge_swing_twist(q_rel, axis)
+        # Uniform [+X Ant, +Y Sup, +Z Right]: knee flexion (shank toward -X) rotates about -Z
+        angles[..., 0] = -angles[..., 0]
+        return angles
 
     def compute_hip_angles(self, side: Optional[str] = None) -> np.ndarray:
         """
         Computes 3D hip joint angles (pelvis -> thigh) for the specified side.
 
         Returns:
-            Array of shape (N, 3) in degrees: [Flexion/Extension, Abduction/Adduction, Int/Ext Rotation].
+            Array of shape (N, 3) in degrees: [Flexion/Extension (+ Flex), Abduction/Adduction, Int/Ext Rotation].
         """
         target_side = side or self.leading_side
-        return self._compute_joint_angles("pelvis", f"thigh_{target_side}")
+        prox_key = "pelvis"
+        dist_key = f"thigh_{target_side}"
+        r_prox_cal, r_dist_cal = self._get_static_calibrated_rotations(prox_key, dist_key)
+        angles = (r_prox_cal.inv() * r_dist_cal).as_euler("ZXY", degrees=True)
+        if angles.ndim == 2 and angles.shape[0] > 1:
+            angles = np.unwrap(angles, period=360.0, axis=0)
+        return angles
 
     def compute_trunk_angles(self) -> np.ndarray:
         """
@@ -630,70 +792,10 @@ class JointKinematics:
             Array of shape (N, 3) in degrees using clinical signs:
             [Flexion (+) / Extension (-), Lateral Bending (+ Right), Axial Torsion (+ Left)].
         """
-        if "pelvis" not in self.trial.sensors or "trunk" not in self.trial.sensors:
-            raise KeyError(
-                f"Missing required sensors: 'pelvis' and/or 'trunk' "
-                f"(available: {self.trial.sensor_names})"
-            )
-
-        q_p_raw, p_rec = self._get_healthy_quat("pelvis", self.trial)
-        q_t_raw, t_rec = self._get_healthy_quat("trunk", self.trial)
-        if q_p_raw is None or q_t_raw is None:
-            raise ValueError("Quaternions not available for 'pelvis' / 'trunk'")
-
-        if p_rec and not t_rec:
-            q_p_raw = self._align_reconstructed_yaw_to_partner(q_p_raw, "pelvis", q_t_raw, "trunk")
-        elif t_rec and not p_rec:
-            q_t_raw = self._align_reconstructed_yaw_to_partner(q_t_raw, "trunk", q_p_raw, "pelvis")
-
-        if (
-            self.static_trial is not None
-            and "pelvis" in self.static_trial.sensors
-            and "trunk" in self.static_trial.sensors
-        ):
-            qs_p_raw, sp_rec = self._get_healthy_quat("pelvis", self.static_trial)
-            qs_t_raw, st_rec = self._get_healthy_quat("trunk", self.static_trial)
-            if qs_p_raw is not None and qs_t_raw is not None:
-                if sp_rec and not st_rec:
-                    qs_p_raw = self._align_reconstructed_yaw_to_partner(
-                        qs_p_raw, "pelvis", qs_t_raw, "trunk"
-                    )
-                elif st_rec and not sp_rec:
-                    qs_t_raw = self._align_reconstructed_yaw_to_partner(
-                        qs_t_raw, "trunk", qs_p_raw, "pelvis"
-                    )
-
-                r_p_stat = R.from_quat(to_scipy_quat(compute_mean_quaternion(qs_p_raw)))
-                r_t_stat = R.from_quat(to_scipy_quat(compute_mean_quaternion(qs_t_raw)))
-
-                x_fwd = (r_p_stat * R.from_matrix(SENSOR_TO_ANATOMICAL_ROTATIONS["pelvis"])).apply(
-                    [1.0, 0.0, 0.0]
-                )
-                x_fwd[2] = 0.0
-                norm_fwd = float(np.linalg.norm(x_fwd))
-                x_fwd = (x_fwd / norm_fwd) if norm_fwd > 1e-6 else np.array([1.0, 0.0, 0.0])
-                y_up = np.array([0.0, 0.0, 1.0])
-                z_right = np.cross(x_fwd, y_up)
-                z_right /= np.linalg.norm(z_right)
-                r_g_n = R.from_matrix(np.column_stack([x_fwd, y_up, z_right]))
-
-                r_p_cal = R.from_quat(to_scipy_quat(normalize_quaternions(q_p_raw))) * (
-                    r_p_stat.inv() * r_g_n
-                )
-                r_t_cal = R.from_quat(to_scipy_quat(normalize_quaternions(q_t_raw))) * (
-                    r_t_stat.inv() * r_g_n
-                )
-
-                angles = (r_p_cal.inv() * r_t_cal).as_euler("ZXY", degrees=True)
-                if angles.ndim == 2 and angles.shape[0] > 1:
-                    angles = np.unwrap(angles, period=360.0, axis=0)
-                angles[..., 0] = -angles[..., 0]
-                return angles
-
-        q_p_a = align_sensor_to_anatomical(q_p_raw, "pelvis")
-        q_t_a = align_sensor_to_anatomical(q_t_raw, "trunk")
-        q_rel = compute_relative_rotation(q_p_a, q_t_a)
-        angles = decompose_cardan_zxy(q_rel, degrees=True)
+        r_prox_cal, r_dist_cal = self._get_static_calibrated_rotations("pelvis", "trunk")
+        angles = (r_prox_cal.inv() * r_dist_cal).as_euler("ZXY", degrees=True)
+        if angles.ndim == 2 and angles.shape[0] > 1:
+            angles = np.unwrap(angles, period=360.0, axis=0)
         angles[..., 0] = -angles[..., 0]
         return angles
 

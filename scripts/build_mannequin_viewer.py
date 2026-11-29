@@ -19,6 +19,7 @@ from pathlib import Path
 import json
 import sys
 import numpy as np
+from scipy.spatial.transform import Rotation as R
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -26,7 +27,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.dead_reckoning import InertialDeadReckoner
 from src.dynamics import BodyDynamics
-from src.kinematics import JointKinematics
+from src.kinematics import (
+    JointKinematics,
+    _TRUE_ISB_ROTATIONS,
+    compute_mean_quaternion,
+    to_scipy_quat,
+)
 from src.loader import DataLoader
 from src.segmentation import detect_turns
 
@@ -53,6 +59,44 @@ ATHLETE_METADATA = {
 }
 
 
+def _compute_static_posture_angles(stat, stance: str) -> tuple[float, float]:
+    """
+    Computes static upright leading-leg ankle dorsiflexion and knee flexion [deg]
+    from the athlete's `statica` calibration trial using `_TRUE_ISB_ROTATIONS`.
+    """
+    side = "r" if stance == "goofy" else "l"
+    shank_key = f"shank_{side}"
+    thigh_key = f"thigh_{side}"
+    if stat is None or shank_key not in stat.sensors or thigh_key not in stat.sensors:
+        return 16.0, 22.0
+
+    jk = JointKinematics(stat, stance=stance, static_trial=stat)
+    qs_sh, sh_rec = jk._get_healthy_quat(shank_key, stat)
+    qs_th, th_rec = jk._get_healthy_quat(thigh_key, stat)
+    if qs_sh is None or qs_th is None:
+        return 16.0, 22.0
+
+    if sh_rec and not th_rec:
+        qs_sh = jk._align_reconstructed_yaw_to_partner(qs_sh, shank_key, qs_th, thigh_key)
+    elif th_rec and not sh_rec:
+        qs_th = jk._align_reconstructed_yaw_to_partner(qs_th, thigh_key, qs_sh, shank_key)
+
+    r_sh = R.from_quat(to_scipy_quat(compute_mean_quaternion(qs_sh))) * R.from_matrix(
+        _TRUE_ISB_ROTATIONS[shank_key]
+    )
+    r_th = R.from_quat(to_scipy_quat(compute_mean_quaternion(qs_th))) * R.from_matrix(
+        _TRUE_ISB_ROTATIONS[thigh_key]
+    )
+    x_sh = r_sh.apply([1.0, 0.0, 0.0])
+    x_sh[2] = 0.0
+    norm_x = float(np.linalg.norm(x_sh))
+    x_sh = (x_sh / norm_x) if norm_x > 1e-6 else np.array([1.0, 0.0, 0.0])
+    y_sh = r_sh.apply([0.0, 1.0, 0.0])
+    ankle_deg = float(np.clip(np.rad2deg(np.arctan2(np.dot(y_sh, x_sh), y_sh[2])), 10.0, 28.0))
+    knee_deg = float(np.clip(-(r_th.inv() * r_sh).as_euler("ZXY", degrees=True)[0], 15.0, 32.0))
+    return ankle_deg, knee_deg
+
+
 def _extract_descent_clip(
     ath,
     tname: str,
@@ -66,6 +110,8 @@ def _extract_descent_clip(
     trial_label: str,
     title: str,
     category: str,
+    static_ankle_deg: float = 16.0,
+    static_knee_deg: float = 22.0,
 ) -> dict:
     """Extracts a downsampled (~25 Hz) descent clip with 3D ISB + Seel functional kinematics."""
     stance = ath.stance
@@ -135,6 +181,8 @@ def _extract_descent_clip(
         "category": category,
         "stance": stance,
         "is_static": False,
+        "static_ankle_deg": static_ankle_deg,
+        "static_knee_deg": static_knee_deg,
         "duration": t_d[-1],
         "n_samples": len(t_d),
         "t": t_d,
@@ -198,6 +246,10 @@ def extract_all_clips(data_root: Path) -> dict:
         }
 
         # 1. Static reference clip (~32 Hz, step=4 from 128 Hz)
+        raw_ankle, raw_knee = _compute_static_posture_angles(stat, stance)
+        stat_ankle = round(raw_ankle, 1)
+        stat_knee = round(raw_knee, 1)
+
         kin_stat = JointKinematics(stat, stance=stance, static_trial=stat).process()
         idx_s = np.arange(0, min(len(kin_stat.time), 1000), 4)
         t_s = np.round(kin_stat.time[idx_s] - kin_stat.time[0], 2).tolist()
@@ -213,6 +265,8 @@ def extract_all_clips(data_root: Path) -> dict:
             "category": meta["category"],
             "stance": stance,
             "is_static": True,
+            "static_ankle_deg": stat_ankle,
+            "static_knee_deg": stat_knee,
             "duration": t_s[-1],
             "n_samples": len(t_s),
             "t": t_s,
@@ -267,6 +321,8 @@ def extract_all_clips(data_root: Path) -> dict:
                     trial_label=tname,
                     title=f"{aid} — {tname} ({meta['category']}, {stance.capitalize()})",
                     category=meta["category"],
+                    static_ankle_deg=stat_ankle,
+                    static_knee_deg=stat_knee,
                 )
 
     return clips
@@ -302,6 +358,7 @@ def extract_public_demo_clips(data_root: Path) -> dict:
     for spec in specs:
         ath = loader.load_athlete(spec["src_aid"])
         stat = ath.trials["statica"]
+        raw_ankle, raw_knee = _compute_static_posture_angles(stat, ath.stance)
         cid = f"{spec['athlete_id']}_{spec['trial_type']}"
         clips[cid] = _extract_descent_clip(
             ath,
@@ -315,6 +372,8 @@ def extract_public_demo_clips(data_root: Path) -> dict:
             trial_label=spec["trial_label"],
             title=spec["title"],
             category=spec["category"],
+            static_ankle_deg=int(round(raw_ankle)),
+            static_knee_deg=int(round(raw_knee)),
         )
     return clips
 
@@ -1702,7 +1761,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       let gLoad = clip.g_load ? lerpVal(clip.g_load) : 1.0;
       let slipDeg = clip.slip_deg ? lerpVal(clip.slip_deg) : 0.0;
 
-      // Direct ISB Rotation Matrices + Seel Functional Knee Hinge (calibrated to +22° static stance)
+      // Direct ISB Rotation Matrices + Seel Functional Knee Hinge (calibrated per-athlete static stance)
       let kneeLead = lerpVec3(clip.knee_lead);
       let trunk = lerpVec3(clip.trunk);
       let hipLead = lerpVec3(clip.hip_lead);
@@ -1716,7 +1775,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const edgingRad = edgingDeg * toRad;
       const pitchRad = pitchDeg * toRad;
 
-      const kneeFlexDeg = 22 + kneeLead[0];
+      const baseKneeDeg = (clip.static_knee_deg != null) ? clip.static_knee_deg : 22;
+      const kneeFlexDeg = baseKneeDeg + kneeLead[0];
       const kneeFlexRad = clamp(kneeFlexDeg, -25, 115) * toRad;
 
       // ----------------------------------------------------------------------
@@ -1808,8 +1868,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const toeDir = new THREE.Vector3(0, 0, s).applyQuaternion(qBoard);
       const noseDir = new THREE.Vector3(1, 0, 0).applyQuaternion(qBoard);
 
-      // Ankle dorsiflexion in stiff snowboard boot (physiologically bounded: ~8° to 17°)
-      const ankleDorsi = clamp(0.14 + 0.18 * Math.sin(kneeFlexRad), 0.12, 0.30);
+      // Ankle dorsiflexion in stiff snowboard boot (anchored on athlete's static boot forward lean)
+      const baseAnkleRad = ((clip.static_ankle_deg != null) ? clip.static_ankle_deg : 16) * toRad;
+      const ankleDorsi = clamp(
+        baseAnkleRad + 0.18 * (Math.sin(kneeFlexRad) - Math.sin(baseKneeDeg * toRad)),
+        0.14,
+        0.56
+      );
       const shankPitchAngle = clamp(-0.3 * pitchRad, -15 * toRad, 15 * toRad);
 
       const deltaKnee = upBoard.clone().multiplyScalar(SEGS.shankLen * Math.cos(ankleDorsi) * Math.cos(shankPitchAngle))
@@ -1851,15 +1916,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const hipLatDeg = clamp(hipLead[1], -25, 25);
       const hipRotDeg = clamp(hipLead[2], -35, 35);
       const pelvisPitchRad = useHip
-        ? clamp(thighTilt + hipFlexDeg * toRad, -10 * toRad, 65 * toRad)
+        ? clamp(thighTilt + hipFlexDeg * toRad, -10 * toRad, 78 * toRad)
         : 0;
 
       const qPelvisRel = new THREE.Quaternion().setFromEuler(
         new THREE.Euler(
           pelvisPitchRad,
-          (0.4 * hipRotDeg) * toRad,
-          (0.4 * hipLatDeg) * toRad,
-          "YXZ"
+          (-0.4 * hipRotDeg) * toRad,
+          (-0.4 * hipLatDeg) * toRad,
+          "XZY"
         )
       );
       const qPelvis = qRiderBase.clone().multiply(qPelvisRel);
@@ -1873,15 +1938,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       // 6. Trunk, Neck & Head (qTrunk)
       // ----------------------------------------------------------------------
       const trunkFlexDeg = clamp(trunk[0], -25, 45);
-      const trunkLatDeg = clamp(trunk[1], -35, 35);
-      const trunkTorsDeg = clamp(trunk[2], -60, 60);
+      const trunkLatDeg = clamp(trunk[1], -50, 50);
+      const trunkTorsDeg = clamp(trunk[2], -65, 65);
 
       const qTrunkRel = new THREE.Quaternion().setFromEuler(
         new THREE.Euler(
           trunkFlexDeg * toRad,
           trunkTorsDeg * toRad,
           trunkLatDeg * toRad,
-          "YXZ"
+          "XZY"
         )
       );
       const qTrunk = qPelvis.clone().multiply(qTrunkRel);
@@ -2178,7 +2243,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       plotLine(clip.pitch_deg, "#d29922", 1.4);
 
       // 3. Leading Knee Flexion (Solid Bright Green)
-      const kneeFlex = clip.knee_lead.map(v => 22 + v[0]);
+      const baseKneeDeg = (clip.static_knee_deg != null) ? clip.static_knee_deg : 22;
+      const kneeFlex = clip.knee_lead.map(v => baseKneeDeg + v[0]);
       plotLine(kneeFlex, "#3fb950", 2.2, false);
 
       // 4. Trunk Axial Torsion rel Pelvis (Purple)
@@ -2230,13 +2296,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       slider.value = 0;
       document.getElementById("time-readout").textContent = `0.00 / ${clip.duration.toFixed(2)} s`;
 
-      // Adjust camera focus
+      // Adjust camera focus (stance-aware so Goofy riders face the camera cleanly)
+      const camS = (clip && clip.stance === "goofy") ? -1 : 1;
       if (clip.is_static) {
         controls.target.set(0, 0.85, 0);
-        camera.position.set(2.4, 1.8, 2.8);
+        camera.position.set(2.4, 1.8, 2.8 * camS);
       } else {
         controls.target.set(0, 0.85, 0);
-        camera.position.set(3.2, 2.3, 3.6);
+        camera.position.set(3.2, 2.3, 3.6 * camS);
       }
       controls.update();
 
@@ -2334,17 +2401,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function setCameraView(view) {
+      const camS = (clip && clip.stance === "goofy") ? -1 : 1;
       if (view === "orbit") {
-        camera.position.set(3.0, 2.2, 3.2);
+        camera.position.set(3.0, 2.2, 3.2 * camS);
         controls.target.set(0, 0.85, 0);
       } else if (view === "front") {
-        camera.position.set(0, 1.2, 3.8);
+        camera.position.set(0, 1.2, 3.8 * camS);
         controls.target.set(0, 0.85, 0);
       } else if (view === "side") {
         camera.position.set(3.8, 1.1, 0);
         controls.target.set(0, 0.85, 0);
       } else if (view === "top") {
-        camera.position.set(0, 4.6, 0.01);
+        camera.position.set(0, 4.6, 0.01 * camS);
         controls.target.set(0, 0, 0);
       }
       controls.update();
