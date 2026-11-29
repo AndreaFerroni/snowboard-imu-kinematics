@@ -622,13 +622,80 @@ class JointKinematics:
 
     def compute_trunk_angles(self) -> np.ndarray:
         """
-        Computes 3D spine/trunk angles relative to pelvis (pelvis -> trunk).
-        Measures torso flexion/extension, lateral bending, and rotational anticipation/counter-rotation.
+        Computes 3D spine/trunk angles relative to pelvis (pelvis -> trunk) using per-segment
+        static upright calibration onto a shared gravity-aligned anatomical frame when `static_trial`
+        is available, eliminating sacrum/sternum mounting-tilt crosstalk.
 
         Returns:
-            Array of shape (N, 3) in degrees: [Flexion/Extension (Z), Lateral Bending (X), Axial Torsion (Y)].
+            Array of shape (N, 3) in degrees using clinical signs:
+            [Flexion (+) / Extension (-), Lateral Bending (+ Right), Axial Torsion (+ Left)].
         """
-        return self._compute_joint_angles("pelvis", "trunk")
+        if "pelvis" not in self.trial.sensors or "trunk" not in self.trial.sensors:
+            raise KeyError(
+                f"Missing required sensors: 'pelvis' and/or 'trunk' "
+                f"(available: {self.trial.sensor_names})"
+            )
+
+        q_p_raw, p_rec = self._get_healthy_quat("pelvis", self.trial)
+        q_t_raw, t_rec = self._get_healthy_quat("trunk", self.trial)
+        if q_p_raw is None or q_t_raw is None:
+            raise ValueError("Quaternions not available for 'pelvis' / 'trunk'")
+
+        if p_rec and not t_rec:
+            q_p_raw = self._align_reconstructed_yaw_to_partner(q_p_raw, "pelvis", q_t_raw, "trunk")
+        elif t_rec and not p_rec:
+            q_t_raw = self._align_reconstructed_yaw_to_partner(q_t_raw, "trunk", q_p_raw, "pelvis")
+
+        if (
+            self.static_trial is not None
+            and "pelvis" in self.static_trial.sensors
+            and "trunk" in self.static_trial.sensors
+        ):
+            qs_p_raw, sp_rec = self._get_healthy_quat("pelvis", self.static_trial)
+            qs_t_raw, st_rec = self._get_healthy_quat("trunk", self.static_trial)
+            if qs_p_raw is not None and qs_t_raw is not None:
+                if sp_rec and not st_rec:
+                    qs_p_raw = self._align_reconstructed_yaw_to_partner(
+                        qs_p_raw, "pelvis", qs_t_raw, "trunk"
+                    )
+                elif st_rec and not sp_rec:
+                    qs_t_raw = self._align_reconstructed_yaw_to_partner(
+                        qs_t_raw, "trunk", qs_p_raw, "pelvis"
+                    )
+
+                r_p_stat = R.from_quat(to_scipy_quat(compute_mean_quaternion(qs_p_raw)))
+                r_t_stat = R.from_quat(to_scipy_quat(compute_mean_quaternion(qs_t_raw)))
+
+                x_fwd = (r_p_stat * R.from_matrix(SENSOR_TO_ANATOMICAL_ROTATIONS["pelvis"])).apply(
+                    [1.0, 0.0, 0.0]
+                )
+                x_fwd[2] = 0.0
+                norm_fwd = float(np.linalg.norm(x_fwd))
+                x_fwd = (x_fwd / norm_fwd) if norm_fwd > 1e-6 else np.array([1.0, 0.0, 0.0])
+                y_up = np.array([0.0, 0.0, 1.0])
+                z_right = np.cross(x_fwd, y_up)
+                z_right /= np.linalg.norm(z_right)
+                r_g_n = R.from_matrix(np.column_stack([x_fwd, y_up, z_right]))
+
+                r_p_cal = R.from_quat(to_scipy_quat(normalize_quaternions(q_p_raw))) * (
+                    r_p_stat.inv() * r_g_n
+                )
+                r_t_cal = R.from_quat(to_scipy_quat(normalize_quaternions(q_t_raw))) * (
+                    r_t_stat.inv() * r_g_n
+                )
+
+                angles = (r_p_cal.inv() * r_t_cal).as_euler("ZXY", degrees=True)
+                if angles.ndim == 2 and angles.shape[0] > 1:
+                    angles = np.unwrap(angles, period=360.0, axis=0)
+                angles[..., 0] = -angles[..., 0]
+                return angles
+
+        q_p_a = align_sensor_to_anatomical(q_p_raw, "pelvis")
+        q_t_a = align_sensor_to_anatomical(q_t_raw, "trunk")
+        q_rel = compute_relative_rotation(q_p_a, q_t_a)
+        angles = decompose_cardan_zxy(q_rel, degrees=True)
+        angles[..., 0] = -angles[..., 0]
+        return angles
 
     def compute_trunk_board_angles(self) -> np.ndarray:
         """

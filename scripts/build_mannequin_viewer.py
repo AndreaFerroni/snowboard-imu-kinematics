@@ -1846,16 +1846,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const pPelvis = pHipLead.clone().sub(hipOffsetVec);
       const pHipTrail = pPelvis.clone().sub(hipOffsetVec);
 
-      // Pelvis orientation from base rider frame + measured hip kinematics
-      const hipFlexDeg = clamp(hipLead[0], -25, 45);
-      const hipLatDeg = clamp(hipLead[1], -20, 20);
-      const hipRotDeg = clamp(hipLead[2], -30, 30);
+      // Pelvis orientation from closed-chain thigh tilt + measured hip flexion kinematics
+      const hipFlexDeg = clamp(hipLead[0], -20, 110);
+      const hipLatDeg = clamp(hipLead[1], -25, 25);
+      const hipRotDeg = clamp(hipLead[2], -35, 35);
+      const pelvisPitchRad = useHip
+        ? clamp(thighTilt + hipFlexDeg * toRad, -10 * toRad, 65 * toRad)
+        : 0;
 
       const qPelvisRel = new THREE.Quaternion().setFromEuler(
         new THREE.Euler(
-          (0.4 * hipFlexDeg) * toRad,
-          (s * 0.4 * hipRotDeg) * toRad,
-          (s * 0.4 * hipLatDeg) * toRad,
+          pelvisPitchRad,
+          (0.4 * hipRotDeg) * toRad,
+          (0.4 * hipLatDeg) * toRad,
           "YXZ"
         )
       );
@@ -1869,15 +1872,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       // ----------------------------------------------------------------------
       // 6. Trunk, Neck & Head (qTrunk)
       // ----------------------------------------------------------------------
-      const trunkFlexDeg = clamp(trunk[0], -35, 55);
-      const trunkLatDeg = clamp(trunk[1], -30, 30);
-      const trunkTorsDeg = clamp(trunk[2], -55, 55);
+      const trunkFlexDeg = clamp(trunk[0], -25, 45);
+      const trunkLatDeg = clamp(trunk[1], -35, 35);
+      const trunkTorsDeg = clamp(trunk[2], -60, 60);
 
       const qTrunkRel = new THREE.Quaternion().setFromEuler(
         new THREE.Euler(
           trunkFlexDeg * toRad,
-          (s * trunkTorsDeg) * toRad,
-          (s * trunkLatDeg) * toRad,
+          trunkTorsDeg * toRad,
+          trunkLatDeg * toRad,
           "YXZ"
         )
       );

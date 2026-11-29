@@ -138,11 +138,23 @@ def test_real_trial_joint_kinematics():
         assert res.knee_angles_deg.shape[1] == 3
         assert np.all(np.abs(res.knee_angles_deg[:, 0]) < 150.0)
 
-    # Check trunk angles (pelvis -> trunk)
+    # Check trunk angles (pelvis -> trunk): clinical forward flexion should dominate Pro runs
     if res.trunk_angles_deg is not None:
         assert res.trunk_angles_deg.ndim == 2
         assert res.trunk_angles_deg.shape[1] == 3
         assert np.all(np.abs(res.trunk_angles_deg[:, 0]) < 120.0)
+        assert float(np.median(res.trunk_angles_deg[:, 0])) > 0.0
+
+    # Sagittal closed-chain torso pitch (pelvis_pitch + trunk_flex) should remain forward-leaning
+    if res.knee_angles_deg is not None and res.hip_angles_deg is not None and res.trunk_angles_deg is not None:
+        knee_flex = 22.0 + res.knee_angles_deg[:, 0]
+        ankle_dorsi = np.rad2deg(
+            np.clip(0.14 + 0.18 * np.sin(np.deg2rad(np.clip(knee_flex, -25.0, 115.0))), 0.12, 0.30)
+        )
+        thigh_tilt = ankle_dorsi - knee_flex
+        pelvis_pitch = np.clip(thigh_tilt + res.hip_angles_deg[:, 0], -10.0, 65.0)
+        torso_pitch = pelvis_pitch + np.clip(res.trunk_angles_deg[:, 0], -25.0, 45.0)
+        assert float(np.mean(torso_pitch > 0.0)) > 0.85
 
     # Check trunk relative to board / binding (shank_lead -> trunk)
     if res.trunk_board_angles_deg is not None:
@@ -216,3 +228,55 @@ def test_hinge_axis_recovers_pure_flexion_with_tilted_axis():
     out = decompose_hinge_swing_twist(q, axis_est)
     np.testing.assert_allclose(out[:, 0], np.rad2deg(ang), atol=0.5)
     assert np.max(np.abs(out[:, 1:])) < 0.5
+
+
+def test_trunk_forward_flexion_sign_and_crosstalk_free_synthetic():
+    """
+    Per-segment static upright calibration removes sacrum/sternum mounting slope
+    crosstalk and returns positive (+) angles for forward spine flexion.
+    """
+    from src.kinematics import from_scipy_quat
+    from src.models import ImuReading, TrialData
+
+    fs = 100.0
+    n = 100
+    t = np.arange(n) / fs
+
+    # Neutral world anatomical frame N: X_N = World +X (anterior), Y_N = World +Z (up), Z_N = World -Y (right)
+    r_g_n = R.from_matrix(np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]]))
+    r_p_sa = R.from_matrix(SENSOR_TO_ANATOMICAL_ROTATIONS["pelvis"])
+    r_t_sa = R.from_matrix(SENSOR_TO_ANATOMICAL_ROTATIONS["trunk"])
+
+    # Static trial with +16 deg sacrum tilt on pelvis and -20 deg sternum slope on trunk
+    r_p_stat = r_g_n * R.from_euler("Z", -16.0, degrees=True) * r_p_sa.inv()
+    r_t_stat = r_g_n * R.from_euler("Z", +20.0, degrees=True) * r_t_sa.inv()
+
+    def _tile(rot_obj: R) -> np.ndarray:
+        q = from_scipy_quat(rot_obj.as_quat())
+        return np.tile(q, (n, 1))
+
+    stat = TrialData(
+        trial_name="statica",
+        athlete_id="syn",
+        sensors={
+            "pelvis": ImuReading("pelvis", fs=fs, time=t, quat=_tile(r_p_stat), acc=np.zeros((n, 3)), gyr=np.zeros((n, 3))),
+            "trunk": ImuReading("trunk", fs=fs, time=t, quat=_tile(r_t_stat), acc=np.zeros((n, 3)), gyr=np.zeros((n, 3))),
+        },
+    )
+
+    # Dynamic trial: trunk leans +30 deg forward (negative about Z_N) and twists +35 deg left (+Y_N)
+    # Using intrinsic ZXY: [-30, 0, +35] -> clinical [Flexion=+30, LatBend=0, AxialTorsion=+35]
+    r_rel_true = R.from_euler("ZXY", [-30.0, 0.0, 35.0], degrees=True)
+    r_t_dyn = r_g_n * r_rel_true * r_g_n.inv() * r_t_stat
+
+    dyn = TrialData(
+        trial_name="dyn",
+        athlete_id="syn",
+        sensors={
+            "pelvis": ImuReading("pelvis", fs=fs, time=t, quat=_tile(r_p_stat), acc=np.zeros((n, 3)), gyr=np.zeros((n, 3))),
+            "trunk": ImuReading("trunk", fs=fs, time=t, quat=_tile(r_t_dyn), acc=np.zeros((n, 3)), gyr=np.zeros((n, 3))),
+        },
+    )
+
+    angles = JointKinematics(dyn, stance="regular", static_trial=stat).compute_trunk_angles()
+    np.testing.assert_allclose(np.median(angles, axis=0), [30.0, 0.0, 35.0], atol=0.5)
