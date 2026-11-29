@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/AndreaFerroni/snowboard-imu-kinematics/actions/workflows/ci.yml/badge.svg)](https://github.com/AndreaFerroni/snowboard-imu-kinematics/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/Tests-17%20passed%20(11%20synthetic%20%2B%206%20OPAL)-success.svg)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-19%20passed%20(12%20synthetic%20%2B%207%20OPAL)-success.svg)](tests/)
 [![Architecture](https://img.shields.io/badge/Kinematics-MEKF%20%2B%20Functional%20Hinge-2ea043.svg)](docs/03_joint_kinematics_and_mekf.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Domain](https://img.shields.io/badge/Domain-Inertial%20Biomechanics-orange.svg)
@@ -23,7 +23,7 @@ This project reconstructs 3D joint angles, carving loads, and slalom trajectorie
 
 - **Sample Size (`N = 6` athletes):** The 13 OPAL runs come from 3 Pros and 3 Amateurs. Both turn-level tests (`N = 137` / `N = 156` turns) and run-level tests (`N = 13` runs for RMS slip) treat repeated trials from the same riders as independent observations, so small `p`-values reflect within-cohort consistency rather than population-level independence.
 - **No Optical Knee Ground Truth or RTK-GPS:** Edge-switch timing (`E_k`) was validated against 250 fps Kinovea video (`96.4 ms` MAE across video runs), and gate crossings (`G_k`) matched optical crossings within `+63 ms` Backside / `+110 ms` Frontside on `atleta_03`. By contrast, knee angles (no Vicon system on snow), downhill speed, and dead-reckoned slip angles lack external ground truth.
-- **Standalone `OrientationEKF`:** [`src/orientation_ekf.py`](src/orientation_ekf.py) is a from-scratch 6-state MEKF benchmark evaluated against factory APDM Opal quaternions (`notebooks/07`). Runtime [`JointKinematics`](src/kinematics.py) uses factory 9-DoF Opal quaternions on healthy sensors and triggers bias-compensated `acc + gyr` recovery when static tests fail.
+- **Standalone `OrientationEKF`:** [`src/orientation_ekf.py`](src/orientation_ekf.py) is a from-scratch 6-state MEKF benchmark evaluated against factory APDM Opal quaternions (`notebooks/07`). Runtime [`JointKinematics`](src/kinematics.py) uses factory 9-DoF Opal quaternions on healthy sensors and triggers high-G-gated 9-DoF `OrientationEKF` recovery when valid magnetometer data is present (with bias-compensated 6-DoF `acc + gyr` fallback when magnetometer data is absent) when static tests fail.
 
 ---
 
@@ -53,8 +53,8 @@ flowchart LR
 ![PCA Turn Segmentation Comparison](docs/assets/fig07_segmentation_comparison_atleta02.png)
 
 ### 3. 3D Joint Angles & Attitude Filtering ([`src/orientation_ekf.py`](src/orientation_ekf.py), [`src/kinematics.py`](src/kinematics.py), [`docs/03`](docs/03_joint_kinematics_and_mekf.md))
-- **Sensor Fault Recovery & Standalone MEKF:** On `atleta_04`, a `+1.81 rad/s` gyro bias caused `thigh_r`'s factory quaternion to diverge continuously. `_get_healthy_quat()` flags pods with static gyro bias above `0.15 rad/s` or static tilt error above `15°` and switches them to bias-corrected `acc + gyr` complementary recovery (`reconstruct_quat_from_acc_gyr`). In parallel, `OrientationEKF` benchmarks a custom 6-state MEKF on `SO(3)` against healthy APDM Opal quaternions, disabling gravity updates during the 57.9% of turns above `±2.5 m/s²` (`~1.25 G`) and cutting median pelvis error from `77.6°` (6-DoF expected yaw drift) to `9.9°` (9-DoF).
-- **Functional Knee Hinge & ISB Upper Body:** Because rotated leg straps cause Cardan crosstalk, `estimate_hinge_axis` finds the dominant rotation axis from the fastest 50% of `ω_rel` via 3x3 PCA (inspired by Seel's functional-axis idea), and `decompose_hinge_swing_twist` separates pure knee flexion (`44.4°–47.3°` run medians on `atleta_01` after applying a nominal `+22°` flexed stance offset). Hip and trunk angles use static-boresighted ISB Cardan `ZXY`/`ZYX`.
+- **Sensor Fault Recovery & Standalone MEKF:** On `atleta_04`, a `+1.81 rad/s` gyro bias caused `thigh_r`'s factory quaternion to diverge continuously. `_get_healthy_quat()` flags pods with static gyro bias above `0.15 rad/s` or static tilt error above `15°` and repairs them via high-G-gated 9-DoF `OrientationEKF` when valid magnetometer data is present (`acc_gate_ms2=0.6`, preserving Magnetic North alignment without forced `t=0` yaw override), falling back to bias-corrected 6-DoF `acc + gyr` complementary reconstruction (`reconstruct_quat_from_acc_gyr`) if magnetometer data is absent. In parallel, `OrientationEKF` benchmarks a custom 6-state MEKF on `SO(3)` against healthy APDM Opal quaternions, disabling gravity updates during the 57.9% of turns above `±2.5 m/s²` (`~1.25 G`) and cutting median pelvis error from `77.6°` (6-DoF expected yaw drift) to `9.9°` (9-DoF).
+- **Functional Knee Hinge & Unified ISB Alignment:** Because rotated leg straps cause Cardan crosstalk and OPAL leg pods sit mirrored between left and right limbs, `estimate_hinge_axis()` finds the dominant rotation axis from the fastest 50% of `ω_rel` via 3×3 PCA constrained within a `20°` cone around `+Z_A` (`max_tilt_deg=20.0`), avoiding longitudinal yaw drift while isolating pure knee flexion (`decompose_hinge_swing_twist`). Uniform anatomical bases (`_TRUE_ISB_ROTATIONS`: `[+X Ant, +Y Sup, +Z Right]`) and per-segment static calibration onto a shared pelvis-anchored neutral frame `R_G^N` ensure consistent clinical signs across both Regular and Goofy stances for knee, hip, and trunk angles, while the 3D viewer anchors ankle/knee posture on each athlete's measured `statica` stance (`static_ankle_deg` in `[10°, 28°]`, `static_knee_deg` in `[15°, 32°]`).
 - **Rejected Alternatives:** We retired an open-chain Denavit-Hartenberg UKF (both feet sit locked to one flexing board under 2+ G loads without ZUPT pauses) and rejected Seel's (2014) 2D accelerometer-angle fusion (centripetal zero-crossings cause 360° `atan2` wraps).
 
 ![Knee Kinematics and Edging Roll](docs/assets/fig05_knee_kinematics_and_edging.png)
@@ -133,7 +133,7 @@ flowchart LR
 │   ├── orientation_ekf.py                          # Standalone 6-state MEKF quaternion & bias filter
 │   ├── dynamics.py                                 # World-frame G-load, centripetal v_CoM & yaw rate
 │   └── dead_reckoning.py                           # Slope diagnostic & 0.14 Hz HP dead reckoning
-├── tests/                                          # 11 synthetic + 6 OPAL data-gated tests (pytest)
+├── tests/                                          # 12 synthetic + 7 OPAL data-gated tests (pytest)
 ├── pytest.ini
 ├── requirements.txt
 └── README.md
@@ -150,8 +150,8 @@ python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# Without local data/: runs all 11 synthetic tests (skips 6 OPAL data tests cleanly)
-# With local data/: runs all 17 tests
+# Without local data/: runs all 12 synthetic tests (skips 7 OPAL data tests cleanly)
+# With local data/: runs all 19 tests
 pytest -v
 ```
 
